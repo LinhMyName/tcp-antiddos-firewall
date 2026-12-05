@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"firewall/pkg/config"
+	"firewall/pkg/kernel"
 	"firewall/pkg/proxy"
 	"firewall/pkg/web"
 )
@@ -26,7 +27,19 @@ func main() {
 	geoipFlag := flag.String("geoip", "", "Enable/disable GeoIP international blocker (true/false)")
 	countriesFlag := flag.String("countries", "", "Allowed ISO country codes separated by comma (e.g. VN or VN,SG,JP)")
 	geoipDirFlag := flag.String("geoip-dir", "", "GeoIP filtering direction: both, in, out")
+	xdpInterface := flag.String("xdp-interface", "", "Linux Ethernet interface for XDP ingress filtering, e.g. eth0")
+	xdpGeneric := flag.Bool("xdp-generic", false, "Use generic XDP when the NIC driver does not support native XDP")
+	xdpUDP := flag.String("xdp-udp-limits", "", "UDP port:packets_per_second pairs (0 drops all UDP on that port)")
 	flag.Parse()
+
+	limits, err := kernel.ParseXDPLimits(*xdpUDP)
+	if err == nil && *xdpInterface == "" && (len(limits) > 0 || *xdpGeneric) {
+		err = fmt.Errorf("-xdp-interface is required with XDP options")
+	}
+	if err != nil {
+		fmt.Printf("[FATAL] %v\n", err)
+		os.Exit(1)
+	}
 
 	// 1. Load configuration
 	cfgMgr, err := config.NewManager(*configPath)
@@ -107,6 +120,17 @@ func main() {
 
 	// 2. Initialize Proxy Engine & Web Control Plane
 	engine := proxy.NewEngine(cfgMgr)
+	if *xdpInterface != "" {
+		if err := engine.Kernel().StartXDP(*xdpInterface, *xdpGeneric, limits); err != nil {
+			fmt.Printf("[WARN] XDP inactive on %s, UDP limits unavailable: %v\n", *xdpInterface, err)
+		} else {
+			mode := "native"
+			if *xdpGeneric {
+				mode = "generic"
+			}
+			fmt.Printf("[XDP] Active on %s in %s mode with %d protected UDP ports\n", *xdpInterface, mode, len(limits))
+		}
+	}
 	webSrv := web.NewServer(engine)
 
 	cfg := cfgMgr.Get()
