@@ -3,9 +3,9 @@
 [![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://golang.org/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue?style=flat)](https://github.com/)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Defense Layers](https://img.shields.io/badge/Defense%20Layers-9%20Layers-red.svg)](README.md)
+[![Defense Layers](https://img.shields.io/badge/Defense%20Layers-10%20Layers%20%2B%20XDP-red.svg)](README.md)
 [![Web Control Plane](https://img.shields.io/badge/Web%20Dashboard-Port%208080-cyan.svg)](README.md)
-[![Release](https://img.shields.io/badge/Release-v3.8.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
+[![Release](https://img.shields.io/badge/Release-v3.9.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
 
 Hệ thống **Tường Lửa Kiêm TCP Reverse Proxy Trung Gian** (Anti-DDoS TCP Shield & Cyber Control Plane) hiệu năng cao, chuyên dụng bảo vệ Game Server (hoặc các dịch vụ TCP bất kỳ) đặt trên VPS trung gian để gánh đòn tấn công, lọc sạch traffic độc hại và giấu kín IP Server gốc.
 
@@ -36,7 +36,19 @@ Hỗ trợ chạy native đa nền tảng trên cả **Linux VPS** (Ubuntu, Debi
 
 ---
 
-## ⚡ Tính Năng Chính & 8 Lớp Bảo Vệ
+## 🆕 Trạng Thái Cập Nhật (v3.9.0 — Anti-TCPAmp & High-Concurrency Shield)
+
+- **Layer 0 — XDP eBPF TCP-Amp & SYN-ACK Reflection Shield (Linux 5.15+):** Chặn 100% gói `TCP SYN+ACK` phản xạ (dạng `tcpamp`) nhắm vào các cổng lắng nghe được bảo vệ (`firewall_port`, `web_port`, các route), chặn toàn cục cờ TCP dị dạng (`NULL`, `SYN+FIN`, `SYN+RST`, `FIN+RST`, `XMAS`, `doff < 5`), giới hạn `SYN` theo từng cổng (`-xdp-tcp-syn-limits` / `tcpamp_syn_limit_per_sec`) và giới hạn toàn cục `SYN+ACK` / `RST` ngay ở tầng card mạng trước `conntrack`.
+- **Layer 1 — Linux Kernel `raw`/`mangle` & Sysctl Hardening:** Tự động cài đặt luật `iptables`/`ip6tables -t raw PREROUTING` chặn `SYN+ACK` phản xạ và cờ TCP rác trước khi chạm `nf_conntrack`, chặn `ctstate INVALID` tại `mangle PREROUTING`, kèm tối ưu `optimize-vps.sh` (`ip_local_port_range=32768 60999`, `tcp_synack_retries=1`, `tcp_rfc1337=1`, `nf_conntrack_max=1048576`).
+- **Tối ưu Proxy Engine chịu tải High-Concurrency:** Bật `TCP_DEFER_ACCEPT` trên Linux (chặn `scan.c` & empty connect flood trước `Accept()`), đóng kết nối bị chặn bằng `SO_LINGER=0` chống tràn `TIME_WAIT`, giới hạn goroutine đồng thời, pool hóa buffer đọc handshake, tối ưu `ClusterDetector`/`SubnetTracker` và rate-limit console log chống nghẽn I/O.
+- **Web Control Plane:** Thêm công tắc bật/tắt `TCP-AMP & SYN-ACK REFLECTION SHIELD` và hiển thị bộ đếm drop XDP L0 thời gian thực.
+
+---
+
+## ⚡ Tính Năng Chính & Các Lớp Bảo Vệ
+
+0. **Layer 0: XDP eBPF & Raw Kernel Anti-TCPAmp Shield (Linux)**
+   - Loại bỏ trực tiếp gói `SYN+ACK` phản xạ (`tcpamp`), cờ TCP dị dạng, IP/CIDR bị ban, UDP flood và giới hạn `SYN`/`RST` ngay tại tầng driver/XDP hoặc `iptables raw PREROUTING` trước conntrack.
 
 1. **Layer 1: Access Control (Whitelist & Blacklist)**
    - Hỗ trợ IP đơn và dải CIDR (`10.0.0.0/8`, `192.168.1.0/24`).
@@ -96,8 +108,8 @@ sudo ./optimize-vps.sh
 # 3. Sửa cấu hình config.txt trỏ về server game của bạn
 nano config.txt
 
-# 4. Chạy Firewall
-sudo ./firewall-linux-amd64
+# 4. Chạy Firewall (khuyên dùng kèm -xdp-interface eth0 trên Linux để bật XDP chống TCP-Amp tốc độ card mạng)
+sudo ./firewall-linux-amd64 -xdp-interface eth0
 ```
 
 #### Chạy dưới dạng Systemd Service (Tự khởi động cùng VPS):

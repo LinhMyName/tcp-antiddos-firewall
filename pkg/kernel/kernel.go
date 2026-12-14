@@ -16,7 +16,10 @@ type Blocker struct {
 	enabled      bool
 	hasAdmin     bool
 	useIPSet     bool
+	useNetSet    bool
 	useIPSet6    bool
+	useNetSet6   bool
+	banTTL       time.Duration
 	blockedRules map[string]blockedRule
 	xdp          xdpFilter
 }
@@ -30,6 +33,7 @@ type blockedRule struct {
 func New(enabled bool) *Blocker {
 	b := &Blocker{
 		enabled:      enabled,
+		banTTL:       24 * time.Hour,
 		blockedRules: make(map[string]blockedRule),
 	}
 
@@ -64,6 +68,14 @@ func (b *Blocker) SetEnabled(enabled bool) {
 	b.mu.Unlock()
 }
 
+func (b *Blocker) SetBanTTL(ttl time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if ttl > 0 {
+		b.banTTL = ttl
+	}
+}
+
 // ActiveRuleCount returns the number of OS-level rules managed by the blocker.
 func (b *Blocker) ActiveRuleCount() int {
 	b.mu.Lock()
@@ -72,7 +84,7 @@ func (b *Blocker) ActiveRuleCount() int {
 }
 
 // BlockIP adds an OS-level kernel drop rule for the IP or subnet.
-func (b *Blocker) BlockIP(target string, reason string) error {
+func (b *Blocker) BlockIP(target string, _ string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -99,6 +111,13 @@ func (b *Blocker) BlockIP(target string, reason string) error {
 
 	osFirewall := b.hasAdmin && err == nil
 	xdpErr := updateXDPBan(b.xdp, target, true)
+	if b.xdp != nil && !osFirewall && xdpErr == nil {
+		var status XDPStatus
+		status, xdpErr = b.xdp.status()
+		if xdpErr == nil && !status.Active {
+			xdpErr = fmt.Errorf("XDP is detached")
+		}
+	}
 	if b.xdp != nil && xdpErr == nil && err != nil {
 		fmt.Printf("[KERNEL] Ban %s enforced by XDP only: %v\n", target, err)
 	}
@@ -165,33 +184,39 @@ func (b *Blocker) ClearAllAntiDDoSRules() {
 		_ = exec.Command("powershell", "-Command", "Get-NetFirewallRule -Name 'AntiDDoS_*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule").Run()
 	} else if runtime.GOOS == "linux" {
 		b.clearLinuxGeoIPRules()
-		if b.useIPSet {
-			_ = exec.Command("ipset", "flush", "antiddos_blacklist").Run()
-			_ = exec.Command("ipset", "flush", "antiddos_subnets").Run()
+		b.clearLinuxTCPAmpRules()
+		b.clearLinuxBans("iptables", "", b.useIPSet, b.useNetSet)
+		b.clearLinuxBans("ip6tables", "6", b.useIPSet6, b.useNetSet6)
+		if b.useIPSet || b.useNetSet {
 			_ = exec.Command("ipset", "flush", "antiddos_geo_allow").Run()
-		} else {
-			_ = exec.Command("bash", "-c", "iptables -t mangle -S PREROUTING | grep 'AntiDDoS' | sed 's/-A/-D/' | while read line; do iptables -t mangle $line; done").Run()
-		}
-		if b.useIPSet6 {
-			_ = exec.Command("ipset", "flush", "antiddos_blacklist6").Run()
-			_ = exec.Command("ipset", "flush", "antiddos_subnets6").Run()
-		} else {
-			_ = exec.Command("bash", "-c", "ip6tables -t mangle -S PREROUTING | grep 'AntiDDoS' | sed 's/-A/-D/' | while read line; do ip6tables -t mangle $line; done").Run()
 		}
 	}
 }
 
+func (b *Blocker) clearLinuxBans(iptables, suffix string, ipSet, netSet bool) {
+	if ipSet {
+		_ = exec.Command("ipset", "flush", "antiddos_blacklist"+suffix).Run()
+	}
+	if netSet {
+		_ = exec.Command("ipset", "flush", "antiddos_subnets"+suffix).Run()
+	}
+	if !ipSet || !netSet {
+		rules := fmt.Sprintf("%s -t mangle -S PREROUTING | grep 'AntiDDoS' | sed 's/-A/-D/' | while read line; do %s -t mangle $line; done", iptables, iptables)
+		_ = exec.Command("bash", "-c", rules).Run()
+	}
+}
+
 // SyncGeoIPKernelRules configures OS-level ipset/iptables rules for Inbound and Outbound country filtering on Linux.
-func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, firewallPort int, allowedCIDRs []string, extraAllowed []string) {
+func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, firewallPort int, allowedCIDRs []string, extraAllowed []string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if !b.enabled || !b.hasAdmin || runtime.GOOS != "linux" || !b.useIPSet {
-		return
+	if !b.hasAdmin || runtime.GOOS != "linux" || (!b.useIPSet && !b.useNetSet) {
+		return true
 	}
 
-	b.clearLinuxGeoIPRules()
 	if !enforce || len(allowedCIDRs) == 0 {
-		return
+		b.clearLinuxGeoIPRules()
+		return true
 	}
 
 	var sb strings.Builder
@@ -220,24 +245,153 @@ func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, firewallP
 	cmd.Stdin = strings.NewReader(sb.String())
 	if err := cmd.Run(); err != nil {
 		fmt.Printf("[KERNEL-GEOIP] Failed to load ipset antiddos_geo_allow: %v\n", err)
-		return
+		return false
 	}
 
+	b.clearLinuxGeoIPRules()
 	dir := strings.ToLower(strings.TrimSpace(direction))
 	if dir == "in" || dir == "both" || dir == "" {
 		inCmd := fmt.Sprintf("iptables -t mangle -I PREROUTING 1 -p tcp --dport %d -m set ! --match-set antiddos_geo_allow src -j DROP -m comment --comment AntiDDoS_GeoIP_In", firewallPort)
-		_ = exec.Command("bash", "-c", inCmd).Run()
+		if err := exec.Command("bash", "-c", inCmd).Run(); err != nil {
+			fmt.Printf("[KERNEL-GEOIP] Inbound rules: %v\n", err)
+			return false
+		}
 	}
 	if dir == "out" || dir == "both" || dir == "" {
 		outCmd := "iptables -I OUTPUT 1 -p tcp -m conntrack --ctstate NEW ! --dport 53 -m set ! --match-set antiddos_geo_allow dst -j REJECT -m comment --comment AntiDDoS_GeoIP_Out"
-		_ = exec.Command("bash", "-c", outCmd).Run()
+		if err := exec.Command("bash", "-c", outCmd).Run(); err != nil {
+			fmt.Printf("[KERNEL-GEOIP] Outbound rules: %v\n", err)
+			return false
+		}
 	}
 	fmt.Printf("[KERNEL-GEOIP] Active OS-level GeoIP enforcement [Direction: %s, Subnets: %d]\n", strings.ToUpper(dir), len(allowedCIDRs))
+	return true
 }
 
 func (b *Blocker) clearLinuxGeoIPRules() {
 	_ = exec.Command("bash", "-c", "iptables -t mangle -S PREROUTING | grep 'AntiDDoS_GeoIP_In' | sed 's/-A/-D/' | while read line; do iptables -t mangle $line; done").Run()
 	_ = exec.Command("bash", "-c", "iptables -S OUTPUT | grep 'AntiDDoS_GeoIP_Out' | sed 's/-A/-D/' | while read line; do iptables $line; done").Run()
+}
+
+// SyncTCPAmpKernelRules configures Linux iptables raw/mangle rules to drop TCP amplification
+// (unsolicited SYN-ACK reflections such as tcpamp), bogus TCP flag floods, INVALID TCP state packets,
+// and excessive SYN bursts before they exhaust conntrack or userspace sockets.
+func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synLimitPerSec int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.hasAdmin || runtime.GOOS != "linux" {
+		return true
+	}
+
+	b.clearLinuxTCPAmpRules()
+	if !enabled {
+		return true
+	}
+
+	tools := []string{"iptables"}
+	if _, err := exec.LookPath("ip6tables"); err == nil {
+		tools = append(tools, "ip6tables")
+	}
+
+	// Deduplicate valid ports
+	seen := make(map[int]struct{}, len(protectedPorts))
+	ports := make([]int, 0, len(protectedPorts))
+	for _, p := range protectedPorts {
+		if p > 0 && p <= 65535 {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				ports = append(ports, p)
+			}
+		}
+	}
+
+	bogusFlags := [][2]string{
+		{"ALL", "NONE"},                // NULL scan / flood
+		{"SYN,FIN", "SYN,FIN"},         // SYN+FIN
+		{"SYN,RST", "SYN,RST"},         // SYN+RST
+		{"FIN,RST", "FIN,RST"},         // FIN+RST
+		{"FIN,URG,PSH", "FIN,URG,PSH"}, // XMAS
+		{"ALL", "ALL"},                 // ALL flags set
+	}
+
+	ok := true
+	for _, tool := range tools {
+		// 1. raw PREROUTING: drop bogus TCP flags before conntrack
+		for _, pair := range bogusFlags {
+			args := []string{
+				"-t", "raw", "-I", "PREROUTING", "1",
+				"-p", "tcp", "--tcp-flags", pair[0], pair[1],
+				"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
+			}
+			if err := exec.Command(tool, args...).Run(); err != nil && tool == "iptables" {
+				ok = false
+			}
+		}
+
+		// 2. raw PREROUTING: drop 100% of inbound SYN+ACK to protected listening ports before conntrack
+		for _, port := range ports {
+			portStr := fmt.Sprintf("%d", port)
+			args := []string{
+				"-t", "raw", "-I", "PREROUTING", "1",
+				"-p", "tcp", "--dport", portStr,
+				"--tcp-flags", "SYN,ACK", "SYN,ACK",
+				"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
+			}
+			if err := exec.Command(tool, args...).Run(); err != nil && tool == "iptables" {
+				ok = false
+			}
+		}
+
+		// 3. mangle PREROUTING: drop INVALID TCP packets (unsolicited SYN-ACK/ACK/RST to any port)
+		// without letting the kernel send RST amplification back.
+		invArgs := []string{
+			"-t", "mangle", "-I", "PREROUTING", "1",
+			"-p", "tcp", "-m", "conntrack", "--ctstate", "INVALID",
+			"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
+		}
+		_ = exec.Command(tool, invArgs...).Run()
+
+		// 4. Optional per-port SYN flood guard using hashlimit (best-effort if xt_hashlimit module is present)
+		if synLimitPerSec > 0 {
+			burst := synLimitPerSec * 2
+			if burst < 100 {
+				burst = 100
+			}
+			for _, port := range ports {
+				portStr := fmt.Sprintf("%d", port)
+				synArgs := []string{
+					"-t", "mangle", "-I", "PREROUTING", "1",
+					"-p", "tcp", "--dport", portStr, "--syn",
+					"-m", "hashlimit",
+					"--hashlimit-above", fmt.Sprintf("%d/sec", synLimitPerSec),
+					"--hashlimit-burst", fmt.Sprintf("%d", burst),
+					"--hashlimit-mode", "dstport",
+					"--hashlimit-name", fmt.Sprintf("antiddos_syn_%d", port),
+					"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
+				}
+				_ = exec.Command(tool, synArgs...).Run()
+			}
+		}
+	}
+
+	if ok {
+		fmt.Printf("[KERNEL-TCPAMP] Anti-TCPAmp / SYN-ACK Reflection shield active on %d protected port(s) (SYN cap: %d/s)\n",
+			len(ports), synLimitPerSec)
+	}
+	return ok
+}
+
+func (b *Blocker) clearLinuxTCPAmpRules() {
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			continue
+		}
+		for _, table := range []string{"raw", "mangle"} {
+			cmd := fmt.Sprintf("%s -t %s -S PREROUTING | grep 'AntiDDoS_TCPAmp' | sed 's/-A/-D/' | while read line; do %s -t %s $line; done",
+				tool, table, tool, table)
+			_ = exec.Command("bash", "-c", cmd).Run()
+		}
+	}
 }
 
 func (b *Blocker) checkPrivileges() bool {
@@ -255,43 +409,40 @@ func (b *Blocker) checkPrivileges() bool {
 
 func (b *Blocker) initLinuxFirewall() {
 	if _, err := exec.LookPath("ipset"); err == nil {
-		b.useIPSet = initIPSets("iptables", "inet", "")
-		b.useIPSet6 = initIPSets("ip6tables", "inet6", "6")
+		b.useIPSet = initIPSet("iptables", "inet", "antiddos_blacklist", "hash:ip", "65536")
+		b.useNetSet = initIPSet("iptables", "inet", "antiddos_subnets", "hash:net", "4096")
+		b.useIPSet6 = initIPSet("ip6tables", "inet6", "antiddos_blacklist6", "hash:ip", "65536")
+		b.useNetSet6 = initIPSet("ip6tables", "inet6", "antiddos_subnets6", "hash:net", "4096")
 	}
 }
 
-func initIPSets(iptables, family, suffix string) bool {
-	for _, set := range []struct{ name, kind, size string }{
-		{"antiddos_blacklist" + suffix, "hash:ip", "65536"},
-		{"antiddos_subnets" + suffix, "hash:net", "4096"},
-	} {
-		if output, err := exec.Command("ipset", "create", set.name, set.kind, "family", family,
-			"hashsize", set.size, "maxelem", "1000000", "-exist").CombinedOutput(); err != nil {
-			fmt.Printf("[KERNEL] Cannot create %s: %v %s\n", set.name, err, output)
+func initIPSet(iptables, family, name, kind, size string) bool {
+	if output, err := exec.Command("ipset", "create", name, kind, "family", family,
+		"hashsize", size, "maxelem", "1000000", "-exist").CombinedOutput(); err != nil {
+		fmt.Printf("[KERNEL] Cannot create %s: %v %s\n", name, err, output)
+		return false
+	}
+	rule := []string{"-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", name, "src", "-j", "DROP"}
+	if exec.Command(iptables, rule...).Run() != nil {
+		rule[2] = "-I"
+		if output, err := exec.Command(iptables, rule...).CombinedOutput(); err != nil {
+			fmt.Printf("[KERNEL] Cannot hook %s: %v %s\n", name, err, output)
 			return false
-		}
-		rule := []string{"-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", set.name, "src", "-j", "DROP"}
-		if exec.Command(iptables, rule...).Run() != nil {
-			rule[2] = "-I"
-			if output, err := exec.Command(iptables, rule...).CombinedOutput(); err != nil {
-				fmt.Printf("[KERNEL] Cannot hook %s: %v %s\n", set.name, err, output)
-				return false
-			}
 		}
 	}
 	return true
 }
 
 func (b *Blocker) linuxBanCommand(target string, add bool) *exec.Cmd {
-	iptables, suffix, useSet := "iptables", "", b.useIPSet
+	iptables, suffix, ipSet, netSet := "iptables", "", b.useIPSet, b.useNetSet
 	if strings.Contains(target, ":") {
-		iptables, suffix, useSet = "ip6tables", "6", b.useIPSet6
+		iptables, suffix, ipSet, netSet = "ip6tables", "6", b.useIPSet6, b.useNetSet6
+	}
+	set, useSet := "antiddos_blacklist"+suffix, ipSet
+	if strings.Contains(target, "/") {
+		set, useSet = "antiddos_subnets"+suffix, netSet
 	}
 	if useSet {
-		set := "antiddos_blacklist" + suffix
-		if strings.Contains(target, "/") {
-			set = "antiddos_subnets" + suffix
-		}
 		action := "del"
 		if add {
 			action = "add"
@@ -311,7 +462,7 @@ func (b *Blocker) cleanupLoop() {
 		b.mu.Lock()
 		now := time.Now()
 		for target, rule := range b.blockedRules {
-			if now.Sub(rule.added) >= 24*time.Hour {
+			if now.Sub(rule.added) >= b.banTTL {
 				_ = b.unblockIPLocked(target)
 			}
 		}

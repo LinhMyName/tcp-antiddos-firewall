@@ -1,6 +1,13 @@
 package kernel
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/cilium/ebpf"
+)
 
 func TestParseXDPLimits(t *testing.T) {
 	limits, err := ParseXDPLimits("27015:5000, 19132:2000, 1900:0")
@@ -25,5 +32,42 @@ func TestNormalizeBanTarget(t *testing.T) {
 		if got, err := normalizeBanTarget(input); got != want || err != nil {
 			t.Errorf("%s: got %q, %v, want %q", input, got, err, want)
 		}
+	}
+}
+
+func TestXDPObjectSpec(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("bpf", "xdp_bpfel.o"))
+	if err != nil {
+		t.Fatalf("read bpf object: %v", err)
+	}
+	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("parse XDP ELF/BTF spec: %v", err)
+	}
+	if _, ok := spec.Programs["firewall_xdp"]; !ok {
+		t.Fatalf("missing firewall_xdp program in BPF spec")
+	}
+	wantMaps := map[string]struct {
+		keySize   uint32
+		valueSize uint32
+	}{
+		"fw_banned_ips":  {keySize: 20, valueSize: 1},
+		"fw_banned_nets": {keySize: 24, valueSize: 1},
+		"fw_udp_limits":  {keySize: 2, valueSize: 16},
+		"fw_tcp_ports":   {keySize: 2, valueSize: 20},
+		"fw_tcp_global":  {keySize: 4, valueSize: 44},
+		"fw_xdp_drops":   {keySize: 4, valueSize: 8},
+	}
+	for name, want := range wantMaps {
+		m, ok := spec.Maps[name]
+		if !ok {
+			t.Fatalf("missing BPF map %q", name)
+		}
+		if m.KeySize != want.keySize || m.ValueSize != want.valueSize {
+			t.Fatalf("map %s sizes = (%d, %d), want (%d, %d)", name, m.KeySize, m.ValueSize, want.keySize, want.valueSize)
+		}
+	}
+	if got := spec.Maps["fw_xdp_drops"].MaxEntries; got != 7 {
+		t.Fatalf("fw_xdp_drops max_entries = %d, want 7", got)
 	}
 }

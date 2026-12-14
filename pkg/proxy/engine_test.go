@@ -3,15 +3,79 @@ package proxy
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"firewall/pkg/config"
+	"firewall/pkg/kernel"
 )
+
+func TestStopConcurrent(t *testing.T) {
+	e := &Engine{stopChan: make(chan struct{}), kernel: kernel.New(false)}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 32; i++ {
+		wg.Go(func() {
+			<-start
+			e.Stop()
+		})
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestRouteRebindFailureKeepsListener(t *testing.T) {
+	cfg, err := config.NewManager(filepath.Join(t.TempDir(), "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer primary.Close()
+	old, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	occupied, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	cfg.Update(func(c *config.Config) { c.FirewallHost = "127.0.0.1" })
+	r := &route{Route: Route{ID: 2, Name: "old", ListenPort: old.Addr().(*net.TCPAddr).Port, Enabled: true}, listener: old}
+	e := &Engine{cfgMgr: cfg, listener: primary, routes: []*route{r}}
+	_, err = e.UpdateRoute(r.ID, "new", "", occupied.Addr().(*net.TCPAddr).Port, "", 0, "", "", "", nil)
+	if err == nil || r.Name != "old" || r.listener != old {
+		t.Fatalf("failed edit changed route: name=%q listener=%v err=%v", r.Name, r.listener, err)
+	}
+	client, err := net.DialTimeout("tcp", old.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatalf("old listener stopped: %v", err)
+	}
+	_ = client.Close()
+}
+
+func TestRelayHardErrorClosesPeer(t *testing.T) {
+	input, inputPeer := net.Pipe()
+	output, outputPeer := net.Pipe()
+	defer inputPeer.Close()
+	defer outputPeer.Close()
+	_ = input.SetReadDeadline(time.Now())
+	relay(output, input, func(int) bool { return true })
+	_ = outputPeer.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := outputPeer.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("peer remained open after read error: %v", err)
+	}
+}
 
 func TestProxyEngineEndToEnd(t *testing.T) {
 	// 1. Start mock game backend server
@@ -281,5 +345,49 @@ kernel_block_enabled=false
 	}
 	if engine.stats.TotalBlocked() == 0 {
 		t.Fatalf("expected TotalBlocked > 0 after GeoIP outbound block")
+	}
+}
+
+func TestBuildXDPTCPConfigProtectsListeningPorts(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmpDir, "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.Update(func(c *config.Config) {
+		c.KernelBlockEnabled = false
+		c.FirewallPort = 9999
+		c.WebEnabled = true
+		c.WebPort = 8080
+		c.LayerTCPAmpEnabled = true
+		c.TCPAmpSynLimitPerSec = 1200
+		c.TCPAmpSynAckGlobalPPS = 400
+		c.TCPAmpRstGlobalPPS = 300
+		c.WhitelistFile = filepath.Join(tmpDir, "whitelist.txt")
+		c.BlacklistFile = filepath.Join(tmpDir, "blacklist.txt")
+	})
+
+	e := NewEngine(cfgMgr)
+	defer e.Stop()
+
+	if _, err := e.AddRoute("Extra Node", "", 20001, "127.0.0.1", 14446, "TCP+SYN", "off", "l4_fast"); err != nil {
+		t.Fatalf("add route: %v", err)
+	}
+	e.SetExtraXDPTCPLimits(map[uint16]uint32{9999: 500})
+
+	xdpCfg := e.BuildXDPTCPConfig()
+	if !xdpCfg.Enabled || !xdpCfg.DropInvalidTCP {
+		t.Fatalf("expected XDP TCP-Amp enabled: %+v", xdpCfg)
+	}
+	if xdpCfg.SynAckGlobal != 400 || xdpCfg.RstGlobal != 300 {
+		t.Fatalf("unexpected global limits: %+v", xdpCfg)
+	}
+	for _, port := range []uint16{8080, 9999, 20001} {
+		if got, ok := xdpCfg.ProtectedPorts[port]; !ok || got != 1200 {
+			t.Fatalf("protected port %d = (%d, %v), want (1200, true)", port, got, ok)
+		}
+	}
+	if got := xdpCfg.StrictSynPorts[9999]; got != 500 {
+		t.Fatalf("strict syn override for 9999 = %d, want 500", got)
 	}
 }

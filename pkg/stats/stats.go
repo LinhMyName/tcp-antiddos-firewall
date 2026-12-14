@@ -74,11 +74,14 @@ type Collector struct {
 	peakMbpsIn float64
 	peakPPSIn  int64
 
-	recentAttacks []AttackEvent
-	maxRecent     int
-	history       []TrafficPoint
-	maxHistory    int
-	layerCounts   map[string]int64
+	recentAttacks  []AttackEvent
+	maxRecent      int
+	history        []TrafficPoint
+	maxHistory     int
+	layerCounts    map[string]int64
+	logSec         int64
+	logSecCount    int
+	logSuppressed  int64
 }
 
 // New creates a metrics Collector and initializes the 180-second telemetry buffer.
@@ -209,16 +212,41 @@ func (c *Collector) RecordAttack(ip, threat, sig, reason string) {
 		Details:   reason,
 	}
 
+	var shouldPrint bool
+	var suppressed int64
+
 	c.mu.Lock()
 	c.recentAttacks = append(c.recentAttacks, event)
 	if len(c.recentAttacks) > c.maxRecent {
 		c.recentAttacks = c.recentAttacks[1:]
 	}
 	c.layerCounts[sig]++
+	// Rate-limit console stdout logging to at most 20 lines/sec so high-concurrency
+	// attack floods never block worker goroutines on stdout I/O locks.
+	sec := now.Unix()
+	if sec != c.logSec {
+		suppressed = c.logSuppressed
+		c.logSec = sec
+		c.logSecCount = 1
+		c.logSuppressed = 0
+		shouldPrint = true
+	} else if c.logSecCount < 20 {
+		c.logSecCount++
+		shouldPrint = true
+	} else {
+		c.logSuppressed++
+	}
 	c.mu.Unlock()
 
-	fmt.Printf("[%s] [ATTACK] %s BLOCKED [%s] %s (%s)\n",
-		now.Format("2006-01-02 15:04:05"), ip, threat, sig, reason)
+	if shouldPrint {
+		if suppressed > 0 {
+			fmt.Printf("[%s] [ATTACK] %s BLOCKED [%s] %s (%s) (+%d logs suppressed in last sec)\n",
+				now.Format("2006-01-02 15:04:05"), ip, threat, sig, reason, suppressed)
+		} else {
+			fmt.Printf("[%s] [ATTACK] %s BLOCKED [%s] %s (%s)\n",
+				now.Format("2006-01-02 15:04:05"), ip, threat, sig, reason)
+		}
+	}
 }
 
 // TotalConn returns total connections seen.

@@ -39,13 +39,17 @@ func TestWebControlPlaneEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 on /api/overview, got %d", recOv.Code)
 	}
 
-	// 2. Test POST /api/config (Toggle GeoIP ON, Lockdown ON, Proxy Protocol v1)
+	// 2. Test POST /api/config (Toggle GeoIP ON, Lockdown ON, Proxy Protocol v1, TCP-Amp tuning)
 	cfgBody := map[string]interface{}{
-		"geoip_enabled":           true,
-		"geoip_allowed_countries": "VN,SG",
-		"geoip_direction":         "both",
-		"proxy_protocol":          "v1",
-		"lockdown_whitelist_only": true,
+		"geoip_enabled":            true,
+		"geoip_allowed_countries":  "VN,SG",
+		"geoip_direction":          "both",
+		"proxy_protocol":           "v1",
+		"lockdown_whitelist_only":  true,
+		"layer_tcpamp_enabled":     true,
+		"tcpamp_syn_limit_per_sec": 2500,
+		"tcpamp_synack_global_pps": 300,
+		"tcpamp_rst_global_pps":    250,
 	}
 	rawCfg, _ := json.Marshal(cfgBody)
 	reqCfg := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(rawCfg))
@@ -56,7 +60,9 @@ func TestWebControlPlaneEndpoints(t *testing.T) {
 	}
 
 	updated := cfgMgr.Get()
-	if !updated.GeoIPEnabled || updated.ProxyProtocol != "v1" || !updated.LockdownWhitelistOnly {
+	if !updated.GeoIPEnabled || updated.ProxyProtocol != "v1" || !updated.LockdownWhitelistOnly ||
+		!updated.LayerTCPAmpEnabled || updated.TCPAmpSynLimitPerSec != 2500 ||
+		updated.TCPAmpSynAckGlobalPPS != 300 || updated.TCPAmpRstGlobalPPS != 250 {
 		t.Fatalf("config toggles did not persist: %+v", updated)
 	}
 

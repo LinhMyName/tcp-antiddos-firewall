@@ -1,7 +1,11 @@
 package limiter
 
 import (
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"firewall/pkg/config"
 )
@@ -41,5 +45,38 @@ func TestLimiter(t *testing.T) {
 	allowed4, _ := l.CheckAndRecordConnection(ip, false, cfg)
 	if allowed4 {
 		t.Fatalf("fourth connection should be rejected due to rate limit")
+	}
+}
+
+func TestGlobalWindowRecoversAfterIdle(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.MaxGlobalConnRate = 1
+	l := New()
+	l.globalWindow.add(time.Now().Add(-2 * time.Second))
+	if ok, reason := l.CheckAndRecordConnection("192.0.2.1", false, cfg); !ok {
+		t.Fatal(reason)
+	}
+}
+
+func TestConcurrentGlobalActiveLimit(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.MaxGlobalActive = 1
+	cfg.MaxGlobalConnRate = 256
+	l := New()
+	var admitted atomic.Int64
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 128; i++ {
+		wg.Go(func() {
+			<-start
+			if ok, _ := l.CheckAndRecordConnection(fmt.Sprintf("192.0.2.%d", i+1), false, cfg); ok {
+				admitted.Add(1)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if got := admitted.Load(); got != 1 || l.GlobalActive() != 1 {
+		t.Fatalf("admitted %d, active %d, want 1", got, l.GlobalActive())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,7 +26,7 @@ func (e *Engine) routesFilePath() string {
 	return "routes.json"
 }
 
-// Route represents a linked Firewall Endpoint -> Origin Game Server tunnel.
+// Route is a snapshot of a route's configuration and telemetry.
 type Route struct {
 	ID             int    `json:"id"`
 	Name           string `json:"name"`
@@ -40,17 +41,19 @@ type Route struct {
 	IsPrimary      bool   `json:"is_primary"`
 	CreatedAt      string `json:"created_at"`
 
-	// Runtime telemetry (populated in snapshots)
 	ActiveConns   int64  `json:"active_conns"`
 	TotalConns    int64  `json:"total_conns"`
 	BlockedConns  int64  `json:"blocked_conns"`
 	BytesIn       int64  `json:"bytes_in"`
 	BytesOut      int64  `json:"bytes_out"`
 	LastLatencyMs int64  `json:"last_latency_ms"`
-	OriginStatus  string `json:"origin_status"` // "ONLINE", "OFFLINE", "UNCHECKED"
-	Endpoint      string `json:"endpoint"`      // Computed "domain:listen_port"
+	OriginStatus  string `json:"origin_status"`
+	Endpoint      string `json:"endpoint"`
+}
 
-	// Internal atomic counters & listener state
+type route struct {
+	Route
+
 	activeConns  int64
 	totalConns   int64
 	blockedConns int64
@@ -64,7 +67,7 @@ type Route struct {
 }
 
 // Snapshot returns a clean copy of the route with atomic counters populated for JSON output.
-func (r *Route) Snapshot(defaultHost string) Route {
+func (r *route) Snapshot(defaultHost string) Route {
 	r.statusMu.RLock()
 	st := r.originStatus
 	r.statusMu.RUnlock()
@@ -79,28 +82,17 @@ func (r *Route) Snapshot(defaultHost string) Route {
 		dom = "127.0.0.1"
 	}
 
-	return Route{
-		ID:             r.ID,
-		Name:           r.Name,
-		Domain:         dom,
-		ListenPort:     r.ListenPort,
-		OriginIP:       r.OriginIP,
-		OriginPort:     r.OriginPort,
-		Protocol:       r.Protocol,
-		ProxyProtocol:  r.ProxyProtocol,
-		InspectionMode: r.InspectionMode,
-		Enabled:        r.Enabled,
-		IsPrimary:      r.IsPrimary,
-		CreatedAt:      r.CreatedAt,
-		ActiveConns:    atomic.LoadInt64(&r.activeConns),
-		TotalConns:     atomic.LoadInt64(&r.totalConns),
-		BlockedConns:   atomic.LoadInt64(&r.blockedConns),
-		BytesIn:        atomic.LoadInt64(&r.bytesIn),
-		BytesOut:       atomic.LoadInt64(&r.bytesOut),
-		LastLatencyMs:  atomic.LoadInt64(&r.latencyMs),
-		OriginStatus:   st,
-		Endpoint:       fmt.Sprintf("%s:%d", dom, r.ListenPort),
-	}
+	view := r.Route
+	view.Domain = dom
+	view.ActiveConns = atomic.LoadInt64(&r.activeConns)
+	view.TotalConns = atomic.LoadInt64(&r.totalConns)
+	view.BlockedConns = atomic.LoadInt64(&r.blockedConns)
+	view.BytesIn = atomic.LoadInt64(&r.bytesIn)
+	view.BytesOut = atomic.LoadInt64(&r.bytesOut)
+	view.LastLatencyMs = atomic.LoadInt64(&r.latencyMs)
+	view.OriginStatus = st
+	view.Endpoint = net.JoinHostPort(dom, strconv.Itoa(r.ListenPort))
+	return view
 }
 
 func (e *Engine) initRoutes() {
@@ -122,12 +114,12 @@ func (e *Engine) initRoutes() {
 		_ = json.Unmarshal(data, &saved)
 	}
 
-	e.routes = make([]*Route, 0)
+	e.routes = make([]*route, 0)
 	primaryFound := false
 
 	for i := range saved {
-		sr := saved[i]
-		r := &Route{
+		sr := &saved[i]
+		r := &route{Route: Route{
 			ID:             sr.ID,
 			Name:           sr.Name,
 			Domain:         sr.Domain,
@@ -140,7 +132,7 @@ func (e *Engine) initRoutes() {
 			Enabled:        sr.Enabled,
 			IsPrimary:      sr.IsPrimary,
 			CreatedAt:      sr.CreatedAt,
-			originStatus:   "ONLINE",
+		}, originStatus: "ONLINE",
 		}
 		if r.ID == 1 || r.IsPrimary {
 			r.ID = 1
@@ -154,7 +146,7 @@ func (e *Engine) initRoutes() {
 	}
 
 	if !primaryFound {
-		primary := &Route{
+		primary := &route{Route: Route{
 			ID:             1,
 			Name:           "Primary Game Core #1",
 			Domain:         defaultDom,
@@ -167,9 +159,9 @@ func (e *Engine) initRoutes() {
 			Enabled:        true,
 			IsPrimary:      true,
 			CreatedAt:      time.Now().Format("2006-01-02 15:04:05"),
-			originStatus:   "ONLINE",
+		}, originStatus: "ONLINE",
 		}
-		e.routes = append([]*Route{primary}, e.routes...)
+		e.routes = append([]*route{primary}, e.routes...)
 	}
 
 	_ = e.saveRoutesLocked()
@@ -213,33 +205,42 @@ func (e *Engine) allocateNextPortLocked(preferred int) int {
 }
 
 // startRouteListener starts the TCP listener for a secondary route.
-func (e *Engine) startRouteListener(r *Route) error {
-	if r.IsPrimary {
-		return nil // Primary route uses e.listener in Start()
-	}
-	if !r.Enabled {
+func (e *Engine) startRouteListener(r *route) error {
+	if r.IsPrimary || !r.Enabled || r.listener != nil {
 		return nil
 	}
-	if r.listener != nil {
-		return nil
+	ln, err := e.bindRouteListener(r)
+	if err != nil {
+		return err
 	}
+	e.activateRouteListener(r, ln)
+	return nil
+}
 
+func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
 	cfg := e.cfgMgr.Get()
 	bindHost := cfg.FirewallHost
 	if bindHost == "" {
 		bindHost = "0.0.0.0"
 	}
-	addr := fmt.Sprintf("%s:%d", bindHost, r.ListenPort)
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return fmt.Errorf("failed to bind route #%d on %s: %w", r.ID, addr, err)
+	addr := net.JoinHostPort(bindHost, strconv.Itoa(r.ListenPort))
+	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
+	if !cfg.LayerHalfOpenEnabled || deferSec < 0 {
+		deferSec = 0
 	}
+	ln, err := listenTCP(addr, deferSec)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind route #%d on %s: %w", r.ID, addr, err)
+	}
+	return ln, nil
+}
 
+func (e *Engine) activateRouteListener(r *route, ln net.Listener) {
 	r.listener = ln
 	r.stopListener = make(chan struct{})
 	stopCh := r.stopListener
 
-	go func(route *Route, listener net.Listener, stop <-chan struct{}) {
+	go func(route *route, listener net.Listener, stop <-chan struct{}) {
 		for {
 			conn, err := listener.Accept()
 			if err != nil {
@@ -249,19 +250,19 @@ func (e *Engine) startRouteListener(r *Route) error {
 				case <-e.stopChan:
 					return
 				default:
+					time.Sleep(25 * time.Millisecond)
 					continue
 				}
 			}
-			go e.handleClientForRoute(conn, route)
+			e.dispatchClient(conn, route)
 		}
 	}(r, ln, stopCh)
 
 	fmt.Printf("[ROUTE] Active Endpoint #%d (%s) listening on %s -> Origin %s:%d\n",
-		r.ID, r.Name, addr, r.OriginIP, r.OriginPort)
-	return nil
+		r.ID, r.Name, ln.Addr(), r.OriginIP, r.OriginPort)
 }
 
-func (e *Engine) stopRouteListener(r *Route) {
+func (e *Engine) stopRouteListener(r *route) {
 	if r.stopListener != nil {
 		close(r.stopListener)
 		r.stopListener = nil
@@ -340,7 +341,7 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 		inspectionMode = "strict_game"
 	}
 
-	newRoute := &Route{
+	newRoute := &route{Route: Route{
 		ID:             maxID + 1,
 		Name:           strings.TrimSpace(name),
 		Domain:         strings.TrimSpace(domain),
@@ -353,26 +354,28 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 		Enabled:        true,
 		IsPrimary:      false,
 		CreatedAt:      time.Now().Format("2006-01-02 15:04:05"),
-		originStatus:   "ONLINE",
+	}, originStatus: "ONLINE",
 	}
 
-	// Whitelist the origin IP automatically so outbound GeoIP / ACL never blocks it
-	if parsedIP := net.ParseIP(originIP); parsedIP != nil {
-		_ = e.acl.AddWhitelist(parsedIP.String())
-	}
-
-	// Start listener if engine is already running
 	if e.listener != nil {
 		if err := e.startRouteListener(newRoute); err != nil {
 			return Route{}, err
 		}
 	}
+	if parsedIP := net.ParseIP(originIP); parsedIP != nil {
+		_ = e.acl.AddWhitelist(parsedIP.String())
+	}
 
 	e.routes = append(e.routes, newRoute)
 	_ = e.saveRoutesLocked()
+	snap := newRoute.Snapshot(domain)
+	routeID := newRoute.ID
 
-	go e.PingOrigin(newRoute.ID)
-	return newRoute.Snapshot(domain), nil
+	go func() {
+		e.syncTCPAmp()
+		_, _ = e.PingOrigin(routeID)
+	}()
+	return snap, nil
 }
 
 // UpdateRoute modifies an existing route or toggles its ON/OFF status.
@@ -380,7 +383,7 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 	e.routesMu.Lock()
 	defer e.routesMu.Unlock()
 
-	var target *Route
+	var target *route
 	for _, r := range e.routes {
 		if r.ID == id {
 			target = r
@@ -390,7 +393,7 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 	if target == nil {
 		return Route{}, fmt.Errorf("route #%d not found", id)
 	}
-
+	previous := target.Route
 	portChanged := false
 	if listenPort > 0 && listenPort != target.ListenPort {
 		for _, other := range e.routes {
@@ -412,9 +415,6 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 	}
 	if strings.TrimSpace(originIP) != "" {
 		target.OriginIP = strings.TrimSpace(originIP)
-		if parsedIP := net.ParseIP(target.OriginIP); parsedIP != nil {
-			_ = e.acl.AddWhitelist(parsedIP.String())
-		}
 	}
 	if originPort > 0 && originPort <= 65535 {
 		target.OriginPort = originPort
@@ -443,18 +443,32 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 		})
 		_ = e.cfgMgr.Save()
 	} else if e.listener != nil {
+		var replacement net.Listener
+		if target.Enabled && (portChanged || target.listener == nil) {
+			var err error
+			replacement, err = e.bindRouteListener(target)
+			if err != nil {
+				target.Route = previous
+				return Route{}, err
+			}
+		}
 		if !target.Enabled || portChanged {
 			e.stopRouteListener(target)
 		}
-		if target.Enabled {
-			if err := e.startRouteListener(target); err != nil {
-				return Route{}, err
-			}
+		if replacement != nil {
+			e.activateRouteListener(target, replacement)
+		}
+	}
+	if strings.TrimSpace(originIP) != "" {
+		if parsedIP := net.ParseIP(target.OriginIP); parsedIP != nil {
+			_ = e.acl.AddWhitelist(parsedIP.String())
 		}
 	}
 
 	_ = e.saveRoutesLocked()
-	return target.Snapshot(target.Domain), nil
+	snap := target.Snapshot(target.Domain)
+	go e.syncTCPAmp()
+	return snap, nil
 }
 
 // DeleteRoute stops and removes a secondary route.
@@ -478,44 +492,51 @@ func (e *Engine) DeleteRoute(id int) error {
 	}
 
 	e.routes = append(e.routes[:idx], e.routes[idx+1:]...)
-	return e.saveRoutesLocked()
+	err := e.saveRoutesLocked()
+	go e.syncTCPAmp()
+	return err
 }
 
 // PingOrigin checks TCP connectivity and latency (in ms) to a route's Origin Server.
 func (e *Engine) PingOrigin(id int) (Route, error) {
 	e.routesMu.RLock()
-	var target *Route
+	var target *route
 	for _, r := range e.routes {
 		if r.ID == id {
 			target = r
 			break
 		}
 	}
-	e.routesMu.RUnlock()
-
 	if target == nil {
+		e.routesMu.RUnlock()
 		return Route{}, fmt.Errorf("route #%d not found", id)
 	}
 
-	addr := fmt.Sprintf("%s:%d", target.OriginIP, target.OriginPort)
+	addr := net.JoinHostPort(target.OriginIP, strconv.Itoa(target.OriginPort))
+	e.routesMu.RUnlock()
 	start := time.Now()
 	conn, err := net.DialTimeout("tcp", addr, 2500*time.Millisecond)
 	elapsed := time.Since(start).Milliseconds()
 	if elapsed == 0 && err == nil {
 		elapsed = 1
 	}
-
-	target.statusMu.Lock()
-	if err != nil {
-		target.originStatus = "OFFLINE"
-		atomic.StoreInt64(&target.latencyMs, -1)
-	} else {
+	if conn != nil {
 		_ = conn.Close()
-		target.originStatus = "ONLINE"
-		atomic.StoreInt64(&target.latencyMs, elapsed)
 	}
-	target.statusMu.Unlock()
 
+	e.routesMu.RLock()
+	defer e.routesMu.RUnlock()
+	if addr == net.JoinHostPort(target.OriginIP, strconv.Itoa(target.OriginPort)) {
+		target.statusMu.Lock()
+		if err != nil {
+			target.originStatus = "OFFLINE"
+			atomic.StoreInt64(&target.latencyMs, -1)
+		} else {
+			target.originStatus = "ONLINE"
+			atomic.StoreInt64(&target.latencyMs, elapsed)
+		}
+		target.statusMu.Unlock()
+	}
 	return target.Snapshot(target.Domain), nil
 }
 

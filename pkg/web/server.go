@@ -104,7 +104,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"timestamp": time.Now().Format("15:04:05"),
 		"system": map[string]interface{}{
-			"version":          "v3.8-CYBER-CORE",
+			"version":          "v3.9.0-TCPAMP-SHIELD",
 			"os":               runtime.GOOS,
 			"arch":             runtime.GOARCH,
 			"goroutines":       runtime.NumGoroutine(),
@@ -150,6 +150,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"geoip_blocked_countries":   strings.Join(cfg.GeoIPBlockedCountries, ","),
 			"geoip_kernel_enforce":      cfg.GeoIPKernelEnforce,
 			"kernel_block_enabled":      cfg.KernelBlockEnabled,
+			"layer_tcpamp_enabled":      cfg.LayerTCPAmpEnabled,
+			"tcpamp_syn_limit_per_sec":  cfg.TCPAmpSynLimitPerSec,
+			"tcpamp_synack_global_pps":  cfg.TCPAmpSynAckGlobalPPS,
+			"tcpamp_rst_global_pps":     cfg.TCPAmpRstGlobalPPS,
 			"layer_signature_enabled":   cfg.LayerSignatureEnabled,
 			"layer_halfopen_enabled":    cfg.LayerHalfOpenEnabled,
 			"layer_slowloris_enabled":   cfg.LayerSlowlorisEnabled,
@@ -362,6 +366,18 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := req["kernel_block_enabled"].(bool); ok {
 			c.KernelBlockEnabled = v
+		}
+		if v, ok := req["layer_tcpamp_enabled"].(bool); ok {
+			c.LayerTCPAmpEnabled = v
+		}
+		if v, ok := toInt(req["tcpamp_syn_limit_per_sec"]); ok && v >= 0 {
+			c.TCPAmpSynLimitPerSec = v
+		}
+		if v, ok := toInt(req["tcpamp_synack_global_pps"]); ok && v >= 0 {
+			c.TCPAmpSynAckGlobalPPS = v
+		}
+		if v, ok := toInt(req["tcpamp_rst_global_pps"]); ok && v >= 0 {
+			c.TCPAmpRstGlobalPPS = v
 		}
 		if v, ok := req["layer_signature_enabled"].(bool); ok {
 			c.LayerSignatureEnabled = v

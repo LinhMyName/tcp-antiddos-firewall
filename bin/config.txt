@@ -1,4 +1,4 @@
-# Anti-DDoS High-Performance Firewall v3.8
+# Anti-DDoS High-Performance Firewall v3.9.0
 # Cross-Platform TCP Reverse Proxy & Cyber Control Plane (Linux / Windows)
 
 # ============================================================
@@ -33,12 +33,21 @@ proxy_protocol=off
 # ============================================================
 # DEFENSE LAYER SWITCHES (ON / OFF Real-time Toggles)
 # ============================================================
+layer_tcpamp_enabled=true
 layer_signature_enabled=true
 layer_halfopen_enabled=true
 layer_slowloris_enabled=true
 layer_subnet_enabled=true
 layer_surge_enabled=true
 lockdown_whitelist_only=false
+
+# ============================================================
+# TCP AMPLIFICATION & SYN-ACK REFLECTION SHIELD (XDP / Kernel)
+# ============================================================
+# Chong tool tcpamp (SYN-ACK Reflection), SYN/RST Flood, Malformed TCP flags
+tcpamp_syn_limit_per_sec=1000 # Max SYN/s moi port bao ve (0 = khong gioi han)
+tcpamp_synack_global_pps=500  # Gioi han SYN-ACK toan cuc cho port ngau nhien (XDP)
+tcpamp_rst_global_pps=500     # Gioi han RST toan cuc chong RST flood (XDP)
 
 # ============================================================
 # CONNECTION LIMITS (Per IP)

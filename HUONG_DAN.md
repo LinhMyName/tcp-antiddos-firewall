@@ -279,19 +279,27 @@ sudo journalctl -u game-firewall -f
 9. **Kernel-Level OS Dropping:**
    - Trên **Windows**: Tự động tạo rule trong `netsh advfirewall` để drop packet tại tầng network driver.
    - Trên **Linux**: Tự động chèn rule vào `iptables` để loại bỏ packet trước khi chạm vào user space.
-## Lọc ingress bằng XDP trên Linux
+## Lọc ingress bằng XDP & Chống TCP-Amp (SYN-ACK Reflection) trên Linux
 
-XDP chạy trong đường nhận của driver ở chế độ native và loại gói trước khi đi qua Netfilter. Bật theo từng NIC bằng cờ khởi động. Dùng Linux 5.15+ trên máy little-endian, quyền root và card mạng Ethernet có driver hỗ trợ native XDP. Nếu driver thiếu hỗ trợ, dùng `-xdp-generic` để lọc ở đường nhận chung của kernel.
+XDP chạy trong đường nhận của driver ở chế độ native và loại gói trước khi đi qua Netfilter/conntrack. Bật theo từng NIC bằng cờ khởi động. Dùng Linux 5.15+ trên máy little-endian, quyền root và card mạng Ethernet có driver hỗ trợ native XDP. Nếu driver thiếu hỗ trợ, dùng `-xdp-generic` để lọc ở đường nhận chung của kernel.
 
 ```bash
 ip -br link
-go build -o /tmp/firewall-xdp ./cmd/firewall
-sudo /tmp/firewall-xdp -config config.txt -xdp-interface eth0 \
-  -xdp-udp-limits 27015:5000,1900:0
+sudo ./bin/optimize-vps.sh
+sudo ./bin/firewall-linux-amd64 -config config.txt -xdp-interface eth0 \
+  -xdp-udp-limits 27015:5000,1900:0 \
+  -xdp-tcp-syn-limits 9999:1000
 ```
 
-Thay `eth0` bằng NIC ingress và dùng cổng đích nhìn thấy trên NIC, trước DNAT. Ví dụ trên chia một ngân sách 5.000 gói/giây cho UDP cổng 27015 trên toàn NIC, cộng chung IPv4/IPv6 và mọi CPU. Mức `0` chặn datagram UDP của cổng 1900. Ngưỡng là tham số cấu hình, có thể điều chỉnh theo tải hợp lệ. Bỏ `-xdp-udp-limits` để chỉ dùng lớp drop IP và subnet. XDP lọc dịch vụ UDP hiện có, không mở socket hay chuyển tiếp UDP. Fragment sau fragment đầu tiên đi tiếp xuống kernel vì không mang cổng đích. Lớp drop sớm giảm tải máy nhưng không giải phóng băng thông đã dùng trên đường truyền đến máy.
+Khi `layer_tcpamp_enabled=true` (mặc định bật), Firewall tự động kích hoạt khiên chống các công cụ khuếch đại/phản xạ TCP (`tcpamp`, SYN-ACK reflection, SYN/RST flood, port scanner tốc độ cao):
+- **XDP (Layer 0, trước `sk_buff` & `conntrack`):**
+  - Chặn 100% gói `TCP SYN+ACK` giả nhắm vào mọi cổng lắng nghe được bảo vệ (`firewall_port`, `web_port`, và tất cả route đang bật), không phát sinh `RST` phản hồi và không tốn bảng `conntrack`.
+  - Chặn toàn cục gói TCP dị dạng (header `< 20` byte, `doff < 5`, cờ `NULL`, `SYN+FIN`, `SYN+RST`, `FIN+RST`, `XMAS`, `FIN/PSH/URG` thiếu `ACK`).
+  - Giới hạn tốc độ `SYN` theo từng cổng bảo vệ (`tcpamp_syn_limit_per_sec` hoặc `-xdp-tcp-syn-limits`), đồng thời giới hạn `SYN+ACK` (`tcpamp_synack_global_pps`) và `RST` (`tcpamp_rst_global_pps`) toàn cục nếu kẻ tấn công nhắm vào cổng ngẫu nhiên/ephemeral.
+- **Linux Kernel (`iptables raw` + `mangle` + `sysctl` trong `optimize-vps.sh`):** Chạy tự động khi có quyền root (kể cả khi không gắn XDP) để chặn `SYN+ACK` vào cổng lắng nghe & cờ TCP dị dạng tại bảng `raw PREROUTING` trước conntrack, chặn gói `ctstate INVALID` tại `mangle PREROUTING`, và dùng `TCP_DEFER_ACCEPT` + `SO_LINGER=0` cho kết nối bị từ chối.
 
-Khi `kernel_block_enabled=true`, các ban áp dụng qua kernel blocker được đồng bộ sang XDP. IP đơn dùng BPF hash map với tra cứu trung bình O(1), còn CIDR dùng LPM trie. Linux tiếp tục dùng `ipset` cho ban IPv4/IPv6 khi có, hoặc luật iptables/ip6tables khi không khởi tạo được set tương ứng. Các mục chỉ có trong file ACL vẫn được xử lý ở TCP proxy. Khi XDP gắn thất bại, tiến trình báo cảnh báo và lớp giới hạn UDP XDP không chạy. Xem `system.xdp` trong JSON của `GET /api/overview` để biết chế độ đính kèm và tổng gói drop theo lý do.
+Thay `eth0` bằng NIC ingress và dùng cổng đích nhìn thấy trên NIC, trước DNAT. Ví dụ trên chia một ngân sách 5.000 gói/giây cho UDP cổng 27015 trên toàn NIC, cộng chung IPv4/IPv6 và mọi CPU. Mức `0` chặn datagram UDP của cổng 1900. Ngưỡng là tham số cấu hình, có thể điều chỉnh theo tải hợp lệ. Bỏ `-xdp-udp-limits` để chỉ dùng lớp drop IP/subnet và khiên TCP-Amp. XDP lọc dịch vụ UDP hiện có, không mở socket hay chuyển tiếp UDP. Fragment sau fragment đầu tiên đi tiếp xuống kernel vì không mang cổng đích. Lớp drop sớm giảm tải máy nhưng không giải phóng băng thông đã dùng trên đường truyền đến máy.
 
-Kiểm tra verifier và hành vi pass/drop trên Linux bằng `FIREWALL_TEST_XDP=1 sudo --preserve-env=FIREWALL_TEST_XDP "$(command -v go)" test -v ./pkg/kernel -run TestXDPPackets`. Nếu chỉnh mã C, tạo lại object nhúng bằng `go generate ./pkg/kernel` với Clang hỗ trợ BPF.
+Khi `kernel_block_enabled=true`, các ban áp dụng qua kernel blocker được đồng bộ sang XDP. IP đơn dùng BPF hash map với tra cứu trung bình O(1), còn CIDR dùng LPM trie. Linux tiếp tục dùng `ipset` cho ban IPv4/IPv6 khi có, hoặc luật iptables/ip6tables khi không khởi tạo được set tương ứng. Các mục chỉ có trong file ACL vẫn được xử lý ở TCP proxy. Khi XDP gắn thất bại, tiến trình báo cảnh báo và lớp lọc XDP không chạy (lớp `iptables raw/mangle` vẫn hoạt động nếu có quyền root). Xem `system.xdp` trong JSON của `GET /api/overview` để biết chế độ đính kèm và tổng gói drop theo từng lý do (`banned`, `invalid_udp`, `udp_rate_limited`, `invalid_tcp`, `tcp_synack_dropped`, `tcp_syn_rate_limited`, `tcp_rst_rate_limited`).
+
+Kiểm tra verifier và hành vi pass/drop trên Linux bằng `FIREWALL_TEST_XDP=1 sudo --preserve-env=FIREWALL_TEST_XDP "$(command -v go)" test -v ./pkg/kernel -run '^TestXDP(Packets|TCPAmpDefense|ConcurrentUDPBudget)$'`. Nếu chỉnh mã C, tạo lại object nhúng bằng `go generate ./pkg/kernel` với Clang hỗ trợ BPF.

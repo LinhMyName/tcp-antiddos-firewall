@@ -28,19 +28,43 @@ type xdpPrefixKey struct {
 }
 
 type xdpUDPLimit struct {
-	WindowCount uint64
-	PPS         uint32
-	Reserved    uint32
+	Lock   uint32
+	Window uint32
+	Count  uint32
+	PPS    uint32
+}
+
+type xdpTCPPortLimit struct {
+	Lock   uint32
+	Window uint32
+	Count  uint32
+	SynPPS uint32
+	Policy uint32
+}
+
+type xdpTCPGlobalConfig struct {
+	Lock           uint32
+	DropInvalidTCP uint32
+	SynAckPPS      uint32
+	SynPPS         uint32
+	RstPPS         uint32
+	SynAckWindow   uint32
+	SynAckCount    uint32
+	SynWindow      uint32
+	SynCount       uint32
+	RstWindow      uint32
+	RstCount       uint32
 }
 
 type linuxXDP struct {
-	objects *ebpf.Collection
-	link    link.Link
-	device  string
-	mode    string
+	objects     *ebpf.Collection
+	link        link.Link
+	device      string
+	mode        string
+	activePorts map[uint16]struct{}
 }
 
-func attachXDP(device string, generic bool, limits map[uint16]uint32) (xdpFilter, error) {
+func attachXDP(device string, generic bool, limits map[uint16]uint32, tcpCfg XDPTCPConfig) (xdpFilter, error) {
 	nic, err := net.InterfaceByName(device)
 	if err != nil {
 		return nil, err
@@ -51,7 +75,7 @@ func attachXDP(device string, generic bool, limits map[uint16]uint32) (xdpFilter
 	if err := rlimit.RemoveMemlock(); err != nil {
 		return nil, fmt.Errorf("prepare BPF memory limit: %w", err)
 	}
-	objects, err := loadXDP(limits)
+	objects, err := loadXDP(limits, tcpCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -68,10 +92,25 @@ func attachXDP(device string, generic bool, limits map[uint16]uint32) (xdpFilter
 		objects.Close()
 		return nil, fmt.Errorf("attach %s XDP to %s: %w", mode, device, err)
 	}
-	return &linuxXDP{objects: objects, link: attachment, device: device, mode: mode}, nil
+	x := &linuxXDP{
+		objects:     objects,
+		link:        attachment,
+		device:      device,
+		mode:        mode,
+		activePorts: make(map[uint16]struct{}),
+	}
+	if tcpCfg.Enabled {
+		for p := range tcpCfg.ProtectedPorts {
+			x.activePorts[p] = struct{}{}
+		}
+		for p := range tcpCfg.StrictSynPorts {
+			x.activePorts[p] = struct{}{}
+		}
+	}
+	return x, nil
 }
 
-func loadXDP(limits map[uint16]uint32) (*ebpf.Collection, error) {
+func loadXDP(limits map[uint16]uint32, tcpCfg ...XDPTCPConfig) (*ebpf.Collection, error) {
 	spec, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(xdpObject))
 	if err != nil {
 		return nil, err
@@ -86,7 +125,84 @@ func loadXDP(limits map[uint16]uint32) (*ebpf.Collection, error) {
 			return nil, fmt.Errorf("set UDP limit for port %d: %w", port, err)
 		}
 	}
+	if len(tcpCfg) > 0 {
+		if err := applyXDPTCPConfig(objects, tcpCfg[0], nil); err != nil {
+			objects.Close()
+			return nil, err
+		}
+	}
 	return objects, nil
+}
+
+func applyXDPTCPConfig(objects *ebpf.Collection, cfg XDPTCPConfig, prevPorts map[uint16]struct{}) error {
+	globalMap := objects.Maps["fw_tcp_global"]
+	portMap := objects.Maps["fw_tcp_ports"]
+	if globalMap == nil || portMap == nil {
+		return nil
+	}
+
+	var g xdpTCPGlobalConfig
+	if cfg.Enabled {
+		if cfg.DropInvalidTCP {
+			g.DropInvalidTCP = 1
+		}
+		g.SynAckPPS = cfg.SynAckGlobal
+		g.SynPPS = cfg.SynGlobal
+		g.RstPPS = cfg.RstGlobal
+	}
+	if err := globalMap.Put(uint32(0), g); err != nil {
+		return fmt.Errorf("set XDP TCP global config: %w", err)
+	}
+
+	desired := make(map[uint16]xdpTCPPortLimit)
+	if cfg.Enabled {
+		for port, synPPS := range cfg.ProtectedPorts {
+			policy := xdpTCPPolicyDropSynAck
+			if synPPS > 0 {
+				policy |= xdpTCPPolicySynLimit
+			}
+			desired[port] = xdpTCPPortLimit{
+				SynPPS: synPPS,
+				Policy: policy,
+			}
+		}
+		for port, synPPS := range cfg.StrictSynPorts {
+			desired[port] = xdpTCPPortLimit{
+				SynPPS: synPPS,
+				Policy: xdpTCPPolicyDropSynAck | xdpTCPPolicySynLimit,
+			}
+		}
+	}
+
+	for port := range prevPorts {
+		if _, keep := desired[port]; !keep {
+			if err := portMap.Delete(port); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				return fmt.Errorf("remove XDP TCP port %d: %w", port, err)
+			}
+		}
+	}
+	for port, val := range desired {
+		if err := portMap.Put(port, val); err != nil {
+			return fmt.Errorf("set XDP TCP policy for port %d: %w", port, err)
+		}
+	}
+	return nil
+}
+
+func (x *linuxXDP) syncTCP(cfg XDPTCPConfig) error {
+	if err := applyXDPTCPConfig(x.objects, cfg, x.activePorts); err != nil {
+		return err
+	}
+	x.activePorts = make(map[uint16]struct{})
+	if cfg.Enabled {
+		for p := range cfg.ProtectedPorts {
+			x.activePorts[p] = struct{}{}
+		}
+		for p := range cfg.StrictSynPorts {
+			x.activePorts[p] = struct{}{}
+		}
+	}
+	return nil
 }
 
 func (x *linuxXDP) setBan(prefix netip.Prefix, add bool) error {
@@ -114,7 +230,22 @@ func (x *linuxXDP) setBan(prefix netip.Prefix, add bool) error {
 
 func (x *linuxXDP) status() (XDPStatus, error) {
 	status := XDPStatus{Active: true, Interface: x.device, Mode: x.mode}
-	for i, total := range []*uint64{&status.Banned, &status.InvalidUDP, &status.UDPRateLimited} {
+	if x.link != nil {
+		if err := x.checkAttachment(); err != nil {
+			status.Active = false
+			return status, err
+		}
+	}
+	counters := []*uint64{
+		&status.Banned,
+		&status.InvalidUDP,
+		&status.UDPRateLimited,
+		&status.InvalidTCP,
+		&status.TCPSynAckDropped,
+		&status.TCPSynRateLimited,
+		&status.TCPRstRateLimited,
+	}
+	for i, total := range counters {
 		var perCPU []uint64
 		if err := x.objects.Maps["fw_xdp_drops"].Lookup(uint32(i), &perCPU); err != nil {
 			return status, err
@@ -124,6 +255,17 @@ func (x *linuxXDP) status() (XDPStatus, error) {
 		}
 	}
 	return status, nil
+}
+
+func (x *linuxXDP) checkAttachment() error {
+	info, err := x.link.Info()
+	if err != nil {
+		return err
+	}
+	if details := info.XDP(); details == nil || details.Ifindex == 0 {
+		return fmt.Errorf("XDP is detached from %s", x.device)
+	}
+	return nil
 }
 
 func (x *linuxXDP) Close() error {

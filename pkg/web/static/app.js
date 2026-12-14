@@ -223,7 +223,7 @@
 
       renderHeaderAndKPIs(data);
       syncSwitchesAndInputs(data.config);
-      renderLayerBars(data.layer_counts);
+      renderLayerBars(data.layer_counts, data.system && data.system.xdp);
       renderRoutesTables(data.routes);
       renderThreatStream(data.events);
       drawTrafficChart();
@@ -326,7 +326,7 @@
     }
   }
 
-  function renderLayerBars(counts) {
+  function renderLayerBars(counts, xdp) {
     const container = $('#layerBarsContainer');
     if (!container) return;
 
@@ -356,6 +356,18 @@
       return { label: l.label, value: v };
     });
     rows.splice(3, 0, { label: 'L4 // Deep Packet Signature Engine (29 Rules)', value: sigHits });
+
+    if (xdp && xdp.active) {
+      const xdpTcpDrops =
+        Number(xdp.tcp_synack_dropped || 0) +
+        Number(xdp.invalid_tcp || 0) +
+        Number(xdp.tcp_syn_rate_limited || 0) +
+        Number(xdp.tcp_rst_rate_limited || 0);
+      rows.unshift({
+        label: `L0 // XDP TCP-Amp Shield (${xdp.mode || 'xdp'} @ ${xdp.interface || 'nic'})`,
+        value: xdpTcpDrops
+      });
+    }
 
     const maxVal = Math.max(1, ...rows.map((r) => r.value));
     container.innerHTML = rows.map((r) => {

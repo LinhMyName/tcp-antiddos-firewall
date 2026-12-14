@@ -27,7 +27,7 @@ type SurgeDetector struct {
 	currentSecConns int
 	lastSec         time.Time
 
-	attackTokens    int
+	attackTokens    float64
 	lastTokenRefill time.Time
 }
 
@@ -108,17 +108,14 @@ func (s *SurgeDetector) AllowExternalConnection(cfg *config.Config) bool {
 		return false
 
 	case ModeElevated:
-		// Throttle accept rate to max_accept_rate_attack
 		elapsed := now.Sub(s.lastTokenRefill).Seconds()
+		capacity := float64(cfg.MaxAcceptRateAttack)
 		if elapsed > 0 {
-			s.attackTokens += int(elapsed * float64(cfg.MaxAcceptRateAttack))
-			if s.attackTokens > cfg.MaxAcceptRateAttack {
-				s.attackTokens = cfg.MaxAcceptRateAttack
-			}
+			s.attackTokens = min(capacity, s.attackTokens+elapsed*capacity)
 			s.lastTokenRefill = now
 		}
 
-		if s.attackTokens > 0 {
+		if s.attackTokens >= 1 {
 			s.attackTokens--
 			return true
 		}

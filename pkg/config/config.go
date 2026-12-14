@@ -3,6 +3,7 @@ package config
 import (
 	"bufio"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -29,12 +30,18 @@ type Config struct {
 	ProxyProtocol string
 
 	// Defense Layer ON/OFF Toggles (Real-time switchable from Web UI & config.txt)
+	LayerTCPAmpEnabled    bool
 	LayerSignatureEnabled bool
 	LayerHalfOpenEnabled  bool
 	LayerSlowlorisEnabled bool
 	LayerSubnetEnabled    bool
 	LayerSurgeEnabled     bool
 	LockdownWhitelistOnly bool
+
+	// TCP Amplification / Reflection (SYN-ACK / RST / SYN Flood) Shield
+	TCPAmpSynLimitPerSec  int
+	TCPAmpSynAckGlobalPPS int
+	TCPAmpRstGlobalPPS    int
 
 	// Connection limits per IP (Whitelisted)
 	MaxConnPerIP int
@@ -102,7 +109,7 @@ type Config struct {
 	BlacklistFile string
 }
 
-// DefaultConfig returns reasonable defaults matching v3.8 specs.
+// DefaultConfig returns reasonable defaults matching v3.9.0 specs.
 func DefaultConfig() *Config {
 	return &Config{
 		FirewallHost:           "0.0.0.0",
@@ -115,12 +122,16 @@ func DefaultConfig() *Config {
 		WebPublicDomain:        "",
 		WebAdminPass:           "admin",
 		ProxyProtocol:          "off",
+		LayerTCPAmpEnabled:     true,
 		LayerSignatureEnabled:  true,
 		LayerHalfOpenEnabled:   true,
 		LayerSlowlorisEnabled:  true,
 		LayerSubnetEnabled:     true,
 		LayerSurgeEnabled:      true,
 		LockdownWhitelistOnly:  false,
+		TCPAmpSynLimitPerSec:   1000,
+		TCPAmpSynAckGlobalPPS:  500,
+		TCPAmpRstGlobalPPS:     500,
 		MaxConnPerIP:           200,
 		MaxConnRate:            100,
 		MaxConnPerExternalIP:   5,
@@ -183,7 +194,12 @@ func NewManager(path string) (*Manager, error) {
 	if err := m.Load(); err != nil {
 		// If file doesn't exist, create default config file
 		if os.IsNotExist(err) {
-			_ = m.SaveDefault(path)
+			if err := m.SaveDefault(path); err != nil {
+				return nil, err
+			}
+			if err := m.Load(); err != nil {
+				return nil, err
+			}
 		} else {
 			return nil, err
 		}
@@ -226,7 +242,9 @@ func (m *Manager) Load() error {
 	if err != nil {
 		return err
 	}
-	m.lastMod = info.ModTime()
+	if info.ModTime().Equal(m.lastMod) {
+		return nil
+	}
 
 	file, err := os.Open(m.path)
 	if err != nil {
@@ -289,6 +307,20 @@ func (m *Manager) Load() error {
 				newCfg.ProxyProtocol = "v2"
 			} else {
 				newCfg.ProxyProtocol = "off"
+			}
+		case "layer_tcpamp_enabled":
+			newCfg.LayerTCPAmpEnabled = parseBool(val)
+		case "tcpamp_syn_limit_per_sec":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.TCPAmpSynLimitPerSec = n
+			}
+		case "tcpamp_synack_global_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.TCPAmpSynAckGlobalPPS = n
+			}
+		case "tcpamp_rst_global_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.TCPAmpRstGlobalPPS = n
 			}
 		case "layer_signature_enabled":
 			newCfg.LayerSignatureEnabled = parseBool(val)
@@ -473,8 +505,12 @@ func (m *Manager) Load() error {
 		}
 	}
 
+	if err := scanner.Err(); err != nil {
+		return err
+	}
 	m.cfg = &newCfg
-	return scanner.Err()
+	m.lastMod = info.ModTime()
+	return nil
 }
 
 // Save writes the current active configuration to disk.
@@ -487,7 +523,7 @@ func (m *Manager) Save() error {
 	allowed := strings.Join(cfg.GeoIPAllowedCountries, ",")
 	blocked := strings.Join(cfg.GeoIPBlockedCountries, ",")
 
-	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v3.8
+	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v3.9.0
 # Cross-Platform TCP Reverse Proxy & Cyber Control Plane (Linux / Windows)
 
 # ============================================================
@@ -516,12 +552,20 @@ proxy_protocol=%s
 # ============================================================
 # DEFENSE LAYER SWITCHES (ON / OFF Real-time Toggles)
 # ============================================================
+layer_tcpamp_enabled=%v
 layer_signature_enabled=%v
 layer_halfopen_enabled=%v
 layer_slowloris_enabled=%v
 layer_subnet_enabled=%v
 layer_surge_enabled=%v
 lockdown_whitelist_only=%v
+
+# ============================================================
+# TCP AMPLIFICATION & SYN-ACK REFLECTION SHIELD (XDP / Kernel)
+# ============================================================
+tcpamp_syn_limit_per_sec=%d
+tcpamp_synack_global_pps=%d
+tcpamp_rst_global_pps=%d
 
 # ============================================================
 # CONNECTION LIMITS (Per IP)
@@ -599,12 +643,16 @@ stats_interval_sec=%d
 		cfg.WebPublicDomain,
 		cfg.WebAdminPass,
 		cfg.ProxyProtocol,
+		cfg.LayerTCPAmpEnabled,
 		cfg.LayerSignatureEnabled,
 		cfg.LayerHalfOpenEnabled,
 		cfg.LayerSlowlorisEnabled,
 		cfg.LayerSubnetEnabled,
 		cfg.LayerSurgeEnabled,
 		cfg.LockdownWhitelistOnly,
+		cfg.TCPAmpSynLimitPerSec,
+		cfg.TCPAmpSynAckGlobalPPS,
+		cfg.TCPAmpRstGlobalPPS,
 		cfg.MaxConnPerIP,
 		cfg.MaxConnRate,
 		cfg.MaxConnPerExternalIP,
@@ -658,15 +706,15 @@ func (m *Manager) SaveDefault(path string) error {
 
 // BackendAddress returns host:port for upstream connection.
 func (c *Config) BackendAddress() string {
-	return fmt.Sprintf("%s:%d", c.BackendHost, c.BackendPort)
+	return net.JoinHostPort(c.BackendHost, strconv.Itoa(c.BackendPort))
 }
 
 // FirewallAddress returns host:port for public listening.
 func (c *Config) FirewallAddress() string {
-	return fmt.Sprintf("%s:%d", c.FirewallHost, c.FirewallPort)
+	return net.JoinHostPort(c.FirewallHost, strconv.Itoa(c.FirewallPort))
 }
 
 // WebAddress returns host:port for the Web Control Plane.
 func (c *Config) WebAddress() string {
-	return fmt.Sprintf("%s:%d", c.WebHost, c.WebPort)
+	return net.JoinHostPort(c.WebHost, strconv.Itoa(c.WebPort))
 }

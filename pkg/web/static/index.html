@@ -194,6 +194,17 @@
 
               <div class="switch-row">
                 <div class="sw-info">
+                  <div class="sw-name">TCP-AMP &amp; SYN-ACK REFLECTION SHIELD (XDP / RAW)</div>
+                  <div class="sw-desc">Chặn 100% SYN-ACK phản xạ (tcpamp), cờ TCP dị dạng, SYN/RST flood trước conntrack</div>
+                </div>
+                <label class="cyber-toggle">
+                  <input type="checkbox" data-cfg-toggle="layer_tcpamp_enabled" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="switch-row">
+                <div class="sw-info">
                   <div class="sw-name">OS KERNEL PACKET DROP (iptables / ipset / netsh)</div>
                   <div class="sw-desc">Khóa thẳng IP tấn công ở tầng nhân hệ điều hành</div>
                 </div>
@@ -510,6 +521,18 @@
               </div>
               <h3>Linux Kernel ipset GeoIP Enforcement</h3>
               <p>Đẩy toàn bộ dải CIDR quốc gia xuống nhân Linux (`ipset antiddos_geo_allow` + `iptables PREROUTING & OUTPUT`).</p>
+            </div>
+
+            <div class="sw-card">
+              <div class="sw-card-top">
+                <span class="sw-layer-tag">LAYER 0 // TCP-AMP &amp; XDP</span>
+                <label class="cyber-toggle">
+                  <input type="checkbox" data-cfg-toggle="layer_tcpamp_enabled" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <h3>TCP-Amp &amp; SYN-ACK Reflection Shield</h3>
+              <p>Chặn triệt để gói SYN-ACK phản xạ (như tool tcpamp) vào port lắng nghe, cờ TCP rác (NULL/XMAS/SYN+FIN), SYN/RST flood ở tầng XDP &amp; iptables raw trước conntrack.</p>
             </div>
 
             <div class="sw-card">

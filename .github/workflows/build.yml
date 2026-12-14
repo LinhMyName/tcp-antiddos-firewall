@@ -29,6 +29,9 @@ jobs:
     - name: Run Tests
       run: go test -v ./...
 
+    - name: Verify XDP in the Linux kernel
+      run: sudo env FIREWALL_TEST_XDP=1 GOMODCACHE="$(go env GOMODCACHE)" "$(command -v go)" test -v ./pkg/kernel -run '^TestXDP(Packets|TCPAmpDefense|ConcurrentUDPBudget)$'
+
     - name: Build Windows Binary
       env:
         GOOS: windows

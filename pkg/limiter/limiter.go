@@ -10,13 +10,13 @@ import (
 
 // IPTracker maintains real-time statistics for a single IP address.
 type IPTracker struct {
-	mu             sync.Mutex
-	ActiveConns    int
-	LastSeen       time.Time
-	ConnWindow     []time.Time
-	MsgWindow      []time.Time
-	BytesThisSec   int64
-	LastByteReset  time.Time
+	mu            sync.Mutex
+	ActiveConns   int
+	LastSeen      time.Time
+	ConnWindow    rateWindow
+	MsgWindow     rateWindow
+	BytesThisSec  int64
+	LastByteReset time.Time
 }
 
 // Limiter manages Layer 2 connection tracking and rate limits.
@@ -24,7 +24,7 @@ type Limiter struct {
 	mu              sync.RWMutex
 	trackers        map[string]*IPTracker
 	globalActive    int64
-	globalWindow    []time.Time
+	globalWindow    rateWindow
 	windowMu        sync.Mutex
 	cleanupInterval time.Duration
 }
@@ -33,7 +33,6 @@ type Limiter struct {
 func New() *Limiter {
 	l := &Limiter{
 		trackers:        make(map[string]*IPTracker),
-		globalWindow:    make([]time.Time, 0, 1000),
 		cleanupInterval: 30 * time.Second,
 	}
 
@@ -44,42 +43,26 @@ func New() *Limiter {
 // CheckAndRecordConnection checks if a new connection from ipStr is allowed.
 // If allowed, increments active connection count and records timestamps.
 func (l *Limiter) CheckAndRecordConnection(ipStr string, isWhitelisted bool, cfg *config.Config) (bool, string) {
-	now := time.Now()
-
-	// 1. Check Global active limit
-	active := atomic.LoadInt64(&l.globalActive)
-	if active >= int64(cfg.MaxGlobalActive) {
+	l.windowMu.Lock()
+	if l.GlobalActive() >= int64(cfg.MaxGlobalActive) {
+		l.windowMu.Unlock()
 		return false, "Global active connection limit exceeded"
 	}
-
-	// 2. Check Global rate limit (sliding 1-second window)
-	l.windowMu.Lock()
-	cutoff := now.Add(-time.Second)
-	validIdx := 0
-	for i, t := range l.globalWindow {
-		if t.After(cutoff) {
-			validIdx = i
-			break
-		}
-	}
-	if len(l.globalWindow) > 0 && l.globalWindow[0].Before(cutoff) {
-		l.globalWindow = l.globalWindow[validIdx:]
-	}
-	if len(l.globalWindow) >= cfg.MaxGlobalConnRate {
+	now := time.Now()
+	if l.globalWindow.count(now) >= cfg.MaxGlobalConnRate {
 		l.windowMu.Unlock()
 		return false, "Global connection rate limit exceeded"
 	}
-	l.globalWindow = append(l.globalWindow, now)
+	l.globalWindow.add(now)
+	// Reserve a global slot before admitting another connection on a different IP.
+	atomic.AddInt64(&l.globalActive, 1)
 	l.windowMu.Unlock()
 
-	// 3. Check Per-IP limits
-	tracker := l.getOrCreateTracker(ipStr)
-	tracker.mu.Lock()
+	tracker := l.lockTracker(ipStr)
 	defer tracker.mu.Unlock()
-
+	now = time.Now()
 	tracker.LastSeen = now
 
-	// Determine limits
 	maxConn := cfg.MaxConnPerExternalIP
 	maxRate := cfg.MaxConnRateExternal
 	if isWhitelisted {
@@ -87,36 +70,23 @@ func (l *Limiter) CheckAndRecordConnection(ipStr string, isWhitelisted bool, cfg
 		maxRate = cfg.MaxConnRate
 	}
 
-	// Check concurrent connections
 	if tracker.ActiveConns >= maxConn {
+		atomic.AddInt64(&l.globalActive, -1)
 		return false, "Max concurrent connections exceeded for IP"
 	}
 
-	// Check connection rate (sliding 1-second window)
-	connCutoff := now.Add(-time.Second)
-	newWindow := tracker.ConnWindow[:0]
-	for _, t := range tracker.ConnWindow {
-		if t.After(connCutoff) {
-			newWindow = append(newWindow, t)
-		}
-	}
-	if len(newWindow) >= maxRate {
-		tracker.ConnWindow = newWindow
+	if tracker.ConnWindow.count(now) >= maxRate {
+		atomic.AddInt64(&l.globalActive, -1)
 		return false, "Connection rate limit exceeded for IP"
 	}
-
-	// Allowed! Update counts
-	tracker.ConnWindow = append(newWindow, now)
+	tracker.ConnWindow.add(now)
 	tracker.ActiveConns++
-	atomic.AddInt64(&l.globalActive, 1)
 
 	return true, ""
 }
 
 // ReleaseConnection decrements active connection counts.
 func (l *Limiter) ReleaseConnection(ipStr string) {
-	atomic.AddInt64(&l.globalActive, -1)
-
 	l.mu.RLock()
 	tracker, ok := l.trackers[ipStr]
 	l.mu.RUnlock()
@@ -125,6 +95,7 @@ func (l *Limiter) ReleaseConnection(ipStr string) {
 		tracker.mu.Lock()
 		if tracker.ActiveConns > 0 {
 			tracker.ActiveConns--
+			atomic.AddInt64(&l.globalActive, -1)
 		}
 		tracker.mu.Unlock()
 	}
@@ -143,26 +114,16 @@ func (l *Limiter) CheckPacketRate(ipStr string, bytes int, isWhitelisted bool, c
 	defer tracker.mu.Unlock()
 
 	now := time.Now()
-	cutoff := now.Add(-time.Second)
-
-	// Filter message window
-	newMsgs := tracker.MsgWindow[:0]
-	for _, t := range tracker.MsgWindow {
-		if t.After(cutoff) {
-			newMsgs = append(newMsgs, t)
-		}
-	}
 
 	maxMsgs := cfg.MaxMsgsPerSecExternal
 	if isWhitelisted {
 		maxMsgs = cfg.MaxMsgsPerSec
 	}
 
-	if len(newMsgs) >= maxMsgs {
-		tracker.MsgWindow = newMsgs
+	if tracker.MsgWindow.count(now) >= maxMsgs {
 		return false
 	}
-	tracker.MsgWindow = append(newMsgs, now)
+	tracker.MsgWindow.add(now)
 
 	// Bandwidth check
 	if now.Sub(tracker.LastByteReset) >= time.Second {
@@ -177,27 +138,45 @@ func (l *Limiter) CheckPacketRate(ipStr string, bytes int, isWhitelisted bool, c
 	return true
 }
 
-func (l *Limiter) getOrCreateTracker(ipStr string) *IPTracker {
+type rateWindow struct {
+	entries []time.Time
+	first   int
+}
+
+func (w *rateWindow) count(now time.Time) int {
+	cutoff := now.Add(-time.Second)
+	for w.first < len(w.entries) && !w.entries[w.first].After(cutoff) {
+		w.first++
+	}
+	return len(w.entries) - w.first
+}
+
+func (w *rateWindow) add(now time.Time) {
+	if w.first == len(w.entries) || (len(w.entries) == cap(w.entries) && w.first >= len(w.entries)/2) {
+		w.entries = w.entries[:copy(w.entries, w.entries[w.first:])]
+		w.first = 0
+	}
+	w.entries = append(w.entries, now)
+}
+
+// lockTracker takes the per-IP lock before cleanup can remove that tracker.
+func (l *Limiter) lockTracker(ipStr string) *IPTracker {
 	l.mu.RLock()
 	tracker, ok := l.trackers[ipStr]
-	l.mu.RUnlock()
 	if ok {
+		tracker.mu.Lock()
+		l.mu.RUnlock()
 		return tracker
 	}
+	l.mu.RUnlock()
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if tracker, ok = l.trackers[ipStr]; ok {
-		return tracker
+	if tracker, ok = l.trackers[ipStr]; !ok {
+		tracker = &IPTracker{}
+		l.trackers[ipStr] = tracker
 	}
-
-	tracker = &IPTracker{
-		LastSeen:      time.Now(),
-		ConnWindow:    make([]time.Time, 0, 20),
-		MsgWindow:     make([]time.Time, 0, 100),
-		LastByteReset: time.Now(),
-	}
-	l.trackers[ipStr] = tracker
+	tracker.mu.Lock()
 	return tracker
 }
 

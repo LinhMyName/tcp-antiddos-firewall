@@ -30,10 +30,15 @@ func main() {
 	xdpInterface := flag.String("xdp-interface", "", "Linux Ethernet interface for XDP ingress filtering, e.g. eth0")
 	xdpGeneric := flag.Bool("xdp-generic", false, "Use generic XDP when the NIC driver does not support native XDP")
 	xdpUDP := flag.String("xdp-udp-limits", "", "UDP port:packets_per_second pairs (0 drops all UDP on that port)")
+	xdpTCPSyn := flag.String("xdp-tcp-syn-limits", "", "Optional TCP port:syn_pps overrides for XDP SYN flood limiting (0 drops all SYN on that port)")
 	flag.Parse()
 
 	limits, err := kernel.ParseXDPLimits(*xdpUDP)
-	if err == nil && *xdpInterface == "" && (len(limits) > 0 || *xdpGeneric) {
+	var tcpSynLimits map[uint16]uint32
+	if err == nil {
+		tcpSynLimits, err = kernel.ParseXDPLimits(*xdpTCPSyn)
+	}
+	if err == nil && *xdpInterface == "" && (len(limits) > 0 || len(tcpSynLimits) > 0 || *xdpGeneric) {
 		err = fmt.Errorf("-xdp-interface is required with XDP options")
 	}
 	if err != nil {
@@ -120,15 +125,20 @@ func main() {
 
 	// 2. Initialize Proxy Engine & Web Control Plane
 	engine := proxy.NewEngine(cfgMgr)
+	if len(tcpSynLimits) > 0 {
+		engine.SetExtraXDPTCPLimits(tcpSynLimits)
+	}
 	if *xdpInterface != "" {
-		if err := engine.Kernel().StartXDP(*xdpInterface, *xdpGeneric, limits); err != nil {
-			fmt.Printf("[WARN] XDP inactive on %s, UDP limits unavailable: %v\n", *xdpInterface, err)
+		tcpCfg := engine.BuildXDPTCPConfig()
+		if err := engine.Kernel().StartXDP(*xdpInterface, *xdpGeneric, limits, tcpCfg); err != nil {
+			fmt.Printf("[WARN] XDP inactive on %s, UDP/TCP-Amp XDP filters unavailable: %v\n", *xdpInterface, err)
 		} else {
 			mode := "native"
 			if *xdpGeneric {
 				mode = "generic"
 			}
-			fmt.Printf("[XDP] Active on %s in %s mode with %d protected UDP ports\n", *xdpInterface, mode, len(limits))
+			fmt.Printf("[XDP] Active on %s in %s mode (%d UDP port(s), %d TCP-Amp protected port(s), global SYN-ACK cap=%d/s)\n",
+				*xdpInterface, mode, len(limits), len(tcpCfg.ProtectedPorts)+len(tcpCfg.StrictSynPorts), tcpCfg.SynAckGlobal)
 		}
 	}
 	webSrv := web.NewServer(engine)
@@ -149,12 +159,13 @@ func main() {
 		fmt.Println("\n[FIREWALL] Shutting down cleanly... Releasing resources.")
 		webSrv.Stop()
 		engine.Stop()
-		os.Exit(0)
 	}()
 
-	// 4. Start Firewall Proxy
-	if err := engine.Start(); err != nil {
+	err = engine.Start()
+	if err != nil {
+		webSrv.Stop()
 		fmt.Printf("[FATAL] Firewall engine error: %v\n", err)
 		os.Exit(1)
 	}
+	engine.Stop()
 }

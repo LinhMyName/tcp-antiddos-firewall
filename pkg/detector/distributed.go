@@ -9,19 +9,25 @@ import (
 	"firewall/pkg/config"
 )
 
+type blockedSubnet struct {
+	ipNet *net.IPNet
+	until time.Time
+}
+
 // SubnetTracker tracks blocked IPs per /24 and /16 subnet.
 type SubnetTracker struct {
-	mu           sync.RWMutex
-	blocked24    map[string]map[string]struct{} // subnet24 -> set of IPs
-	blocked16    map[string]map[string]struct{} // subnet16 -> set of /24 subnets
-	autoBlocked  map[string]time.Time           // CIDR -> BlockedUntil
-	onBlockCIDR  func(cidr string, reason string)
+	mu          sync.RWMutex
+	blocked24   map[string]map[string]struct{} // subnet24 -> set of IPs
+	blocked16   map[string]map[string]struct{} // subnet16 -> set of /24 subnets
+	autoBlocked map[string]blockedSubnet       // CIDR -> parsed IPNet + BlockedUntil
+	onBlockCIDR func(cidr string, reason string)
 }
 
 // ClusterDetector detects rapid distributed attacks from multiple distinct IPs.
 type ClusterDetector struct {
 	mu            sync.Mutex
 	recentIPs     map[string]time.Time
+	lastSweep     time.Time
 	isUnderAttack bool
 	attackUntil   time.Time
 }
@@ -38,7 +44,7 @@ func New(onBlockCIDR func(cidr, reason string)) *Detector {
 		subnets: &SubnetTracker{
 			blocked24:   make(map[string]map[string]struct{}),
 			blocked16:   make(map[string]map[string]struct{}),
-			autoBlocked: make(map[string]time.Time),
+			autoBlocked: make(map[string]blockedSubnet),
 			onBlockCIDR: onBlockCIDR,
 		},
 		cluster: &ClusterDetector{
@@ -71,8 +77,11 @@ func (d *Detector) RecordIPBlocked(ipStr string, cfg *config.Config) {
 
 	// Check /24 threshold
 	if len(st.blocked24[subnet24]) >= cfg.SubnetBlockThreshold24 {
-		if _, alreadyBlocked := st.autoBlocked[subnet24]; !alreadyBlocked {
-			st.autoBlocked[subnet24] = time.Now().Add(cfg.BlockDuration3)
+		now := time.Now()
+		if existing, alreadyBlocked := st.autoBlocked[subnet24]; !alreadyBlocked || !now.Before(existing.until) {
+			if _, ipNet, err := net.ParseCIDR(subnet24); err == nil {
+				st.autoBlocked[subnet24] = blockedSubnet{ipNet: ipNet, until: now.Add(cfg.BlockDuration3)}
+			}
 			if st.onBlockCIDR != nil {
 				st.onBlockCIDR(subnet24, fmt.Sprintf("Cluster attack: %d IPs blocked in /24", len(st.blocked24[subnet24])))
 			}
@@ -85,8 +94,10 @@ func (d *Detector) RecordIPBlocked(ipStr string, cfg *config.Config) {
 
 			// Check /16 threshold
 			if len(st.blocked16[subnet16]) >= cfg.SubnetBlockThreshold16 {
-				if _, alreadyBlocked16 := st.autoBlocked[subnet16]; !alreadyBlocked16 {
-					st.autoBlocked[subnet16] = time.Now().Add(cfg.BlockDuration4)
+				if existing16, alreadyBlocked16 := st.autoBlocked[subnet16]; !alreadyBlocked16 || !now.Before(existing16.until) {
+					if _, ipNet16, err := net.ParseCIDR(subnet16); err == nil {
+						st.autoBlocked[subnet16] = blockedSubnet{ipNet: ipNet16, until: now.Add(cfg.BlockDuration4)}
+					}
 					if st.onBlockCIDR != nil {
 						st.onBlockCIDR(subnet16, fmt.Sprintf("Massive cluster: %d /24 subnets blocked in /16", len(st.blocked16[subnet16])))
 					}
@@ -102,18 +113,18 @@ func (d *Detector) IsSubnetBlocked(ipStr string) (bool, string) {
 	st.mu.RLock()
 	defer st.mu.RUnlock()
 
+	if len(st.autoBlocked) == 0 {
+		return false, ""
+	}
 	ip := net.ParseIP(ipStr)
 	if ip == nil {
 		return false, ""
 	}
 
 	now := time.Now()
-	for cidr, until := range st.autoBlocked {
-		if now.Before(until) {
-			_, ipNet, err := net.ParseCIDR(cidr)
-			if err == nil && ipNet.Contains(ip) {
-				return true, fmt.Sprintf("Subnet %s is blocked until %s", cidr, until.Format("15:04:05"))
-			}
+	for cidr, entry := range st.autoBlocked {
+		if now.Before(entry.until) && entry.ipNet != nil && entry.ipNet.Contains(ip) {
+			return true, fmt.Sprintf("Subnet %s is blocked until %s", cidr, entry.until.Format("15:04:05"))
 		}
 	}
 
@@ -128,16 +139,24 @@ func (d *Detector) RecordNewConnectionForCluster(ipStr string, cfg *config.Confi
 	defer cd.mu.Unlock()
 
 	now := time.Now()
-	cutoff := now.Add(-cfg.ClusterDetectWindowSec)
-
-	// Clean older IPs in window
-	for ip, t := range cd.recentIPs {
-		if t.Before(cutoff) {
-			delete(cd.recentIPs, ip)
+	// Sweep expired IPs at most once every 250ms to prevent O(N^2) lock contention under flood.
+	if now.Sub(cd.lastSweep) >= 250*time.Millisecond {
+		cutoff := now.Add(-cfg.ClusterDetectWindowSec)
+		for ip, t := range cd.recentIPs {
+			if t.Before(cutoff) {
+				delete(cd.recentIPs, ip)
+			}
 		}
+		cd.lastSweep = now
 	}
 
-	cd.recentIPs[ipStr] = now
+	maxTracked := cfg.ClusterDetectMinIPs * 20
+	if maxTracked < 4096 {
+		maxTracked = 4096
+	}
+	if _, exists := cd.recentIPs[ipStr]; exists || len(cd.recentIPs) < maxTracked {
+		cd.recentIPs[ipStr] = now
+	}
 
 	// Check if unique IPs in window exceed threshold
 	if len(cd.recentIPs) >= cfg.ClusterDetectMinIPs {
@@ -174,8 +193,8 @@ func (d *Detector) ActiveBlockedSubnetCount() int {
 
 	now := time.Now()
 	count := 0
-	for _, until := range st.autoBlocked {
-		if now.Before(until) {
+	for _, entry := range st.autoBlocked {
+		if now.Before(entry.until) {
 			count++
 		}
 	}
