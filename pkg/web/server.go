@@ -106,7 +106,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"timestamp": time.Now().Format("15:04:05"),
 		"system": map[string]interface{}{
-			"version":          "v3.9.0-TCPAMP-SHIELD",
+			"version":          "v3.9.3",
 			"os":               runtime.GOOS,
 			"arch":             runtime.GOARCH,
 			"goroutines":       runtime.NumGoroutine(),
