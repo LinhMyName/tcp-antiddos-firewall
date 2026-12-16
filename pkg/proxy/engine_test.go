@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
+	"encoding/binary"
 	"fmt"
 	"io"
 	"net"
@@ -283,6 +285,104 @@ kernel_block_enabled=false
 	}
 }
 
+func TestProxyProtocolV2EndToEnd(t *testing.T) {
+	type parsedV2 struct {
+		srcIP   string
+		payload string
+		err     error
+	}
+	resChan := make(chan parsedV2, 1)
+
+	backendListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to start backend mock: %v", err)
+	}
+	defer backendListener.Close()
+	backendAddr := backendListener.Addr().(*net.TCPAddr)
+
+	go func() {
+		conn, err := backendListener.Accept()
+		if err != nil {
+			resChan <- parsedV2{err: err}
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		hdr := make([]byte, 16)
+		if _, err := io.ReadFull(r, hdr); err != nil {
+			resChan <- parsedV2{err: err}
+			return
+		}
+		if !bytes.Equal(hdr[:12], v2Signature) || hdr[12] != 0x21 || hdr[13] != 0x11 {
+			resChan <- parsedV2{err: fmt.Errorf("invalid v2 header: %x", hdr)}
+			return
+		}
+		addrLen := int(binary.BigEndian.Uint16(hdr[14:16]))
+		addrBuf := make([]byte, addrLen)
+		if _, err := io.ReadFull(r, addrBuf); err != nil {
+			resChan <- parsedV2{err: err}
+			return
+		}
+		payload, err := r.ReadString('\n')
+		resChan <- parsedV2{
+			srcIP:   net.IP(addrBuf[0:4]).String(),
+			payload: payload,
+			err:     err,
+		}
+	}()
+
+	tmpDir := t.TempDir()
+	cfgFile := filepath.Join(tmpDir, "config.txt")
+	wlFile := filepath.Join(tmpDir, "whitelist.txt")
+	blFile := filepath.Join(tmpDir, "blacklist.txt")
+	_ = os.WriteFile(wlFile, []byte("127.0.0.1\n"), 0644)
+	_ = os.WriteFile(blFile, []byte(""), 0644)
+
+	testLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	fwPort := testLn.Addr().(*net.TCPAddr).Port
+	testLn.Close()
+
+	cfgContent := fmt.Sprintf(`
+firewall_host=127.0.0.1
+firewall_port=%d
+backend_host=127.0.0.1
+backend_port=%d
+proxy_protocol=v2
+whitelist_file=%s
+blacklist_file=%s
+kernel_block_enabled=false
+`, fwPort, backendAddr.Port, strings.ReplaceAll(wlFile, `\`, `/`), strings.ReplaceAll(blFile, `\`, `/`))
+	_ = os.WriteFile(cfgFile, []byte(cfgContent), 0644)
+
+	cfgMgr, err := config.NewManager(cfgFile)
+	if err != nil {
+		t.Fatalf("failed to load cfg: %v", err)
+	}
+	engine := NewEngine(cfgMgr)
+	go func() { _ = engine.Start() }()
+	defer engine.Stop()
+	time.Sleep(100 * time.Millisecond)
+
+	conn, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", fwPort), 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to connect to firewall: %v", err)
+	}
+	defer conn.Close()
+	_, _ = conn.Write([]byte("GAME_V2_HELLO\n"))
+
+	select {
+	case res := <-resChan:
+		if res.err != nil {
+			t.Fatalf("backend v2 parse failed: %v", res.err)
+		}
+		if res.srcIP != "127.0.0.1" || res.payload != "GAME_V2_HELLO\n" {
+			t.Fatalf("unexpected v2 result: srcIP=%q payload=%q", res.srcIP, res.payload)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for PROXY v2 header at backend")
+	}
+}
+
 func TestGeoIPOutboundBlockingInEngine(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfgFile := filepath.Join(tmpDir, "config.txt")
@@ -389,5 +489,53 @@ func TestBuildXDPTCPConfigProtectsListeningPorts(t *testing.T) {
 	}
 	if got := xdpCfg.StrictSynPorts[9999]; got != 500 {
 		t.Fatalf("strict syn override for 9999 = %d, want 500", got)
+	}
+}
+
+func TestCustomBindIPAndCustomPorts(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmpDir, "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.Update(func(c *config.Config) {
+		c.KernelBlockEnabled = false
+		c.WebEnabled = false
+		c.FirewallHost = "127.0.0.1"
+		c.FirewallPort = 9999
+		c.WhitelistFile = filepath.Join(tmpDir, "whitelist.txt")
+		c.BlacklistFile = filepath.Join(tmpDir, "blacklist.txt")
+	})
+
+	e := NewEngine(cfgMgr)
+	defer e.Stop()
+
+	// Allow low custom ports 1, 2, 80 and same port 80 on distinct bind IPs
+	r1, err := e.AddRouteWithBind("Port 1", "", "127.0.0.1", 1, "127.0.0.1", 14445, "TCP+SYN", "v2", "l4_fast")
+	if err != nil || r1.ListenPort != 1 || r1.ListenHost != "127.0.0.1" {
+		t.Fatalf("expected custom port 1 accepted: route=%+v err=%v", r1, err)
+	}
+	r2, err := e.AddRouteWithBind("Port 2", "", "127.0.0.1", 2, "127.0.0.1", 14445, "TCP+SYN", "v2", "l4_fast")
+	if err != nil || r2.ListenPort != 2 {
+		t.Fatalf("expected custom port 2 accepted: route=%+v err=%v", r2, err)
+	}
+	r80a, err := e.AddRouteWithBind("HTTP A", "", "127.0.0.1", 80, "127.0.0.1", 8081, "RAW-TCP", "v1", "l4_fast")
+	if err != nil || r80a.ListenPort != 80 {
+		t.Fatalf("expected custom port 80 on 127.0.0.1: route=%+v err=%v", r80a, err)
+	}
+	r80b, err := e.AddRouteWithBind("HTTP B", "", "127.0.0.2", 80, "127.0.0.1", 8082, "RAW-TCP", "v2", "l4_fast")
+	if err != nil || r80b.ListenPort != 80 || r80b.ListenHost != "127.0.0.2" {
+		t.Fatalf("expected same port 80 on distinct bind IP 127.0.0.2: route=%+v err=%v", r80b, err)
+	}
+	// Wildcard 0.0.0.0:80 must conflict with 127.0.0.1:80
+	if _, err := e.AddRouteWithBind("Wildcard 80", "", "0.0.0.0", 80, "127.0.0.1", 8083, "RAW-TCP", "off", "l4_fast"); err == nil {
+		t.Fatalf("expected wildcard 0.0.0.0:80 to conflict with 127.0.0.1:80")
+	}
+
+	// Primary Route #1 must NOT be locked — allow custom port & bind host change
+	newHost := "127.0.0.1"
+	updatedPrimary, err := e.UpdateRouteWithBind(1, "", "", &newHost, 443, "", 0, "", "", "", nil)
+	if err != nil || updatedPrimary.ListenPort != 443 || cfgMgr.Get().FirewallPort != 443 {
+		t.Fatalf("expected primary route #1 custom port 443 update: route=%+v cfgPort=%d err=%v", updatedPrimary, cfgMgr.Get().FirewallPort, err)
 	}
 }

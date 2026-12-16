@@ -98,6 +98,15 @@ struct {
 	FIELD(value, u8);
 } fw_banned_nets SEC(".maps");
 
+/* Management ports (e.g. SSH) that ALWAYS bypass XDP bans/rate limits to prevent VPS lockout. */
+struct {
+	TYPE(type, MAP_HASH);
+	TYPE(max_entries, 64);
+	TYPE(map_flags, 1);
+	FIELD(key, u16);
+	FIELD(value, u8);
+} fw_safe_ports SEC(".maps");
+
 struct {
 	TYPE(type, MAP_HASH);
 	TYPE(max_entries, 65535);
@@ -150,6 +159,15 @@ INLINE int banned(struct prefix_key *source)
 {
 	return lookup(&fw_banned_ips, &source->ip) ||
 	       lookup(&fw_banned_nets, source);
+}
+
+INLINE int is_safe_tcp_port(u8 *p, const u8 *end, u32 available)
+{
+	asm volatile("" : "+r"(p));
+	if (available < 4 || p + 4 > end)
+		return 0;
+	u16 dport = be16(p + 2);
+	return lookup(&fw_safe_ports, &dport) != 0;
 }
 
 INLINE int rate_allow(u32 second, u32 *window, u32 *count, u32 limit)
@@ -306,11 +324,14 @@ int firewall_xdp(struct xdp_md *ctx)
 		source.length = 64;
 		source.ip.family = 4;
 		__builtin_memcpy(source.ip.address, p + 12, 4);
-		if (banned(&source))
-			return drop(DROP_BAN);
 		u32 header = (p[0] & 15) * 4;
 		u32 total = be16(p + 2);
 		u16 fragment = be16(p + 6);
+		if (!(fragment & 0x1fff) && header >= 20 && total >= header && p + total <= end &&
+		    p[9] == 6 && is_safe_tcp_port(p + header, end, total - header))
+			return XDP_PASS;
+		if (banned(&source))
+			return drop(DROP_BAN);
 		if ((fragment & 0x1fff) || header < 20 ||
 		    total < header || p + total > end)
 			return XDP_PASS;
@@ -325,13 +346,14 @@ int firewall_xdp(struct xdp_md *ctx)
 	source.length = 160;
 	source.ip.family = 6;
 	__builtin_memcpy(source.ip.address, p + 8, 16);
-	if (banned(&source))
-		return drop(DROP_BAN);
 	u32 remaining = be16(p + 4);
 	u8 next = p[6];
 	p += 40;
-	if (p + remaining > end)
+	if (p + remaining > end) {
+		if (banned(&source))
+			return drop(DROP_BAN);
 		return XDP_PASS;
+	}
 
 	int more_fragments = 0;
 	#pragma clang loop unroll(full)
@@ -339,7 +361,7 @@ int firewall_xdp(struct xdp_md *ctx)
 		if (next == 17 || next == 6)
 			break;
 		if (remaining < 8 || p + 8 > end)
-			return XDP_PASS;
+			break;
 		u32 length;
 		switch (next) {
 		case 0: /* Hop-by-hop options */
@@ -349,8 +371,10 @@ int firewall_xdp(struct xdp_md *ctx)
 			break;
 		case 44: {
 			u16 fragment = be16(p + 2);
-			if (fragment & 0xfff8)
-				return XDP_PASS;
+			if (fragment & 0xfff8) {
+				next = 255;
+				goto check_ban_v6;
+			}
 			more_fragments = fragment & 1;
 			length = 8;
 			break;
@@ -359,14 +383,22 @@ int firewall_xdp(struct xdp_md *ctx)
 			length = ((u32)p[1] + 2) * 4;
 			break;
 		default:
-			return XDP_PASS;
+			next = 255;
+			goto check_ban_v6;
 		}
-		if (length > remaining || p + length > end)
-			return XDP_PASS;
+		if (length > remaining || p + length > end) {
+			next = 255;
+			goto check_ban_v6;
+		}
 		next = p[0];
 		p += length;
 		remaining -= length;
 	}
+check_ban_v6:
+	if (next == 6 && is_safe_tcp_port(p, end, remaining))
+		return XDP_PASS;
+	if (banned(&source))
+		return drop(DROP_BAN);
 	if (next == 17)
 		return udp(p, end, remaining, more_fragments);
 	if (next == 6)

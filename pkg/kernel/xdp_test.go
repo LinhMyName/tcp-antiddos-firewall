@@ -53,6 +53,7 @@ func TestXDPObjectSpec(t *testing.T) {
 	}{
 		"fw_banned_ips":  {keySize: 20, valueSize: 1},
 		"fw_banned_nets": {keySize: 24, valueSize: 1},
+		"fw_safe_ports":  {keySize: 2, valueSize: 1},
 		"fw_udp_limits":  {keySize: 2, valueSize: 16},
 		"fw_tcp_ports":   {keySize: 2, valueSize: 20},
 		"fw_tcp_global":  {keySize: 4, valueSize: 44},
@@ -69,5 +70,36 @@ func TestXDPObjectSpec(t *testing.T) {
 	}
 	if got := spec.Maps["fw_xdp_drops"].MaxEntries; got != 7 {
 		t.Fatalf("fw_xdp_drops max_entries = %d, want 7", got)
+	}
+}
+
+func TestValidateSafeBanTarget(t *testing.T) {
+	// Must refuse dangerous self-bricking bans
+	for _, bad := range []string{
+		"0.0.0.0/0",
+		"::/0",
+		"127.0.0.1",
+		"127.0.0.0/8",
+		"::1",
+		"169.254.1.1",
+		"203.0.0.0/8",
+		"203.0.0.0/15",
+		"2001:db8::/32",
+	} {
+		if _, err := validateSafeBanTarget(bad); err == nil {
+			t.Errorf("expected dangerous ban target %q to be rejected", bad)
+		}
+	}
+	// Must allow normal attacker IPs & /24, /16, /64 subnets
+	for _, okTarget := range []string{
+		"198.51.100.10",
+		"198.51.100.0/24",
+		"198.51.0.0/16",
+		"2001:db8::1",
+		"2001:db8:abcd::/48",
+	} {
+		if _, err := validateSafeBanTarget(okTarget); err != nil {
+			t.Errorf("expected valid ban target %q to be accepted, got %v", okTarget, err)
+		}
 	}
 }

@@ -40,6 +40,7 @@ type Engine struct {
 
 	routesMu       sync.RWMutex
 	routes         []*route
+	running        bool
 	geoSyncMu      sync.Mutex
 	geoPolicy      kernelGeoPolicy
 	tcpAmpMu       sync.Mutex
@@ -55,7 +56,7 @@ type Engine struct {
 type kernelGeoPolicy struct {
 	enforce   bool
 	direction string
-	port      int
+	ports     []int
 	extra     []string
 	synced    bool
 }
@@ -80,10 +81,16 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 
 	behaviorMgr := behavior.New(
 		func(ip, reason string) {
+			if parsed := net.ParseIP(ip); parsed != nil && accessControl.IsWhitelisted(parsed) {
+				return
+			}
 			_ = accessControl.AddBlacklist(ip, reason)
 			statsCollector.RecordAttack(ip, "CRITICAL", "AUTO_BLACKLIST", reason)
 		},
 		func(ip string, level int) {
+			if parsed := net.ParseIP(ip); parsed != nil && accessControl.IsWhitelisted(parsed) {
+				return
+			}
 			if err := kernelBlocker.BlockIP(ip, fmt.Sprintf("Level %d repeated offender", level)); err != nil {
 				fmt.Printf("[KERNEL] Ban %s failed: %v\n", ip, err)
 			}
@@ -169,6 +176,11 @@ func (e *Engine) BuildXDPTCPConfig() kernel.XDPTCPConfig {
 		DropInvalidTCP: cfg.LayerTCPAmpEnabled,
 		ProtectedPorts: make(map[uint16]uint32),
 		StrictSynPorts: extra,
+		SafePorts:      e.kernel.SafePortsUint16(),
+	}
+	safeSet := make(map[uint16]struct{}, len(out.SafePorts))
+	for _, sp := range out.SafePorts {
+		safeSet[sp] = struct{}{}
 	}
 	if cfg.LayerTCPAmpEnabled {
 		if cfg.TCPAmpSynAckGlobalPPS > 0 {
@@ -182,6 +194,9 @@ func (e *Engine) BuildXDPTCPConfig() kernel.XDPTCPConfig {
 			synLimit = uint32(cfg.TCPAmpSynLimitPerSec)
 		}
 		for _, port := range e.ProtectedTCPPorts() {
+			if _, isSSH := safeSet[uint16(port)]; isSSH {
+				continue
+			}
 			out.ProtectedPorts[uint16(port)] = synLimit
 		}
 	}
@@ -226,6 +241,9 @@ func (e *Engine) syncTCPAmp() {
 }
 
 func (e *Engine) syncGeoIP() {
+	if e.kernel == nil || e.geoip == nil {
+		return
+	}
 	e.geoSyncMu.Lock()
 	defer e.geoSyncMu.Unlock()
 	cfg := e.cfgMgr.Get()
@@ -244,7 +262,7 @@ func (e *Engine) syncGeoIP() {
 	}
 	if policy.enforce {
 		policy.direction = cfg.GeoIPDirection
-		policy.port = cfg.FirewallPort
+		policy.ports = e.ProtectedTCPPorts()
 		policy.extra = e.acl.WhitelistEntries()
 		if cfg.BackendHost != "" {
 			if ip := net.ParseIP(cfg.BackendHost); ip != nil {
@@ -263,43 +281,54 @@ func (e *Engine) syncGeoIP() {
 	}
 	previous := e.geoPolicy
 	if !changed && previous.synced && previous.enforce == policy.enforce &&
-		previous.direction == policy.direction && previous.port == policy.port && slices.Equal(previous.extra, policy.extra) {
+		previous.direction == policy.direction && slices.Equal(previous.ports, policy.ports) && slices.Equal(previous.extra, policy.extra) {
 		return
 	}
 	var allowed []string
 	if policy.enforce {
 		allowed = e.geoip.AllowedCIDRs()
 	}
-	policy.synced = e.kernel.SyncGeoIPKernelRules(policy.enforce, policy.direction, policy.port, allowed, policy.extra)
+	policy.synced = e.kernel.SyncGeoIPKernelRules(policy.enforce, policy.direction, policy.ports, allowed, policy.extra)
 	e.geoPolicy = policy
 }
 
 // Start launches the TCP listener(s) and background loops.
 func (e *Engine) Start() error {
+	raiseFileDescriptorLimit()
 	cfg := e.cfgMgr.Get()
-	addr := cfg.FirewallAddress()
 
-	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
-	if !cfg.LayerHalfOpenEnabled || deferSec < 0 {
-		deferSec = 0
-	}
-	ln, err := listenTCP(addr, deferSec)
-	if err != nil {
-		return fmt.Errorf("bind() failed on %s: %w", addr, err)
-	}
 	e.routesMu.Lock()
 	select {
 	case <-e.stopChan:
 		e.routesMu.Unlock()
-		return ln.Close()
+		return nil
 	default:
 	}
-	if e.listener != nil {
+	if e.running || e.listener != nil {
 		e.routesMu.Unlock()
-		_ = ln.Close()
 		return fmt.Errorf("firewall already running")
 	}
-	e.listener = ln
+
+	var primary *route
+	for _, r := range e.routes {
+		if r.IsPrimary {
+			primary = r
+			break
+		}
+	}
+	if primary == nil {
+		e.routesMu.Unlock()
+		return fmt.Errorf("primary route not initialized")
+	}
+	primary.ListenHost = cfg.FirewallHost
+	primary.ListenPort = cfg.FirewallPort
+	primaryLn, err := e.bindRouteListener(primary)
+	if err != nil {
+		e.routesMu.Unlock()
+		return fmt.Errorf("bind() failed on %s: %w", cfg.FirewallAddress(), err)
+	}
+	e.running = true
+	e.activateRouteListener(primary, primaryLn)
 	for _, r := range e.routes {
 		if !r.IsPrimary && r.Enabled {
 			if err := e.startRouteListener(r); err != nil {
@@ -316,24 +345,8 @@ func (e *Engine) Start() error {
 	go e.statsLoop()
 	go e.reloadLoop()
 
-	// Accept loop for Primary Route #1
-	for {
-		clientConn, err := ln.Accept()
-		if err != nil {
-			select {
-			case <-e.stopChan:
-				return nil
-			default:
-				if errors.Is(err, net.ErrClosed) {
-					return err
-				}
-				time.Sleep(25 * time.Millisecond)
-				continue
-			}
-		}
-
-		e.dispatchClient(clientConn, e.primaryRoute())
-	}
+	<-e.stopChan
+	return nil
 }
 
 func (e *Engine) dispatchClient(clientConn net.Conn, route *route) {
@@ -372,13 +385,14 @@ func abortConn(conn net.Conn) {
 func (e *Engine) Stop() {
 	e.stopOnce.Do(func() {
 		e.routesMu.Lock()
+		e.running = false
 		close(e.stopChan)
+		for _, r := range e.routes {
+			e.stopRouteListener(r)
+		}
 		if e.listener != nil {
 			_ = e.listener.Close()
 			e.listener = nil
-		}
-		for _, r := range e.routes {
-			e.stopRouteListener(r)
 		}
 		e.routesMu.Unlock()
 		e.kernel.ClearAllAntiDDoSRules()
@@ -582,12 +596,9 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
-	// Clear initial read deadline & optimize TCP for game latency (disable Nagle)
+	// Clear initial read deadline & optimize TCP for low game latency + dead peer reaping
 	_ = clientConn.SetReadDeadline(time.Time{})
-	if tc, ok := clientConn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetKeepAlive(true)
-	}
+	tuneTCPConn(clientConn)
 
 	// Determine target Origin Server & Proxy Protocol for this route
 	backendHost := cfg.BackendHost
@@ -652,23 +663,21 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
-	if tc, ok := backendConn.(*net.TCPConn); ok {
-		_ = tc.SetNoDelay(true)
-		_ = tc.SetKeepAlive(true)
-	}
+	tuneTCPConn(backendConn)
 
-	// PROXY Protocol Header injection (Forward real client IP to backend)
+	// PROXY Protocol Header injection + initial handshake payload in one writev when enabled
+	var proxyHeader []byte
 	if proxyProto != "" && proxyProto != "off" {
-		header := BuildProxyHeader(proxyProto, clientConn, backendConn)
-		if len(header) > 0 {
-			if _, err := backendConn.Write(header); err != nil {
-				return
-			}
-		}
+		proxyHeader = BuildProxyHeader(proxyProto, clientConn, backendConn)
 	}
 
-	// Forward initial handshake payload to backend
-	_, writeInitErr := backendConn.Write(initialBuf[:n])
+	var writeInitErr error
+	if len(proxyHeader) > 0 {
+		bufs := net.Buffers{proxyHeader, initialBuf[:n]}
+		_, writeInitErr = bufs.WriteTo(backendConn)
+	} else {
+		_, writeInitErr = backendConn.Write(initialBuf[:n])
+	}
 	releaseInitBuf()
 	if writeInitErr != nil {
 		return
@@ -679,24 +688,33 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	var ingressBytes int64
 	var ingress sync.WaitGroup
 	ingress.Go(func() {
+		if isWhitelisted || routeConfig.InspectionMode == "l4_fast" {
+			ingressBytes = relayFast(backendConn, clientConn, func(n int64) {
+				e.stats.AddTrafficIn(n, 1)
+				if route != nil {
+					atomic.AddInt64(&route.bytesIn, n)
+				}
+			})
+			return
+		}
 		ingressBytes = relay(backendConn, clientConn, func(n int) bool {
 			e.stats.AddTrafficIn(int64(n), 1)
 			if route != nil {
 				atomic.AddInt64(&route.bytesIn, int64(n))
 			}
-			if isWhitelisted || e.limiter.CheckPacketRate(ipStr, n, false, cfg) {
+			if e.limiter.CheckPacketRate(ipStr, n, false, cfg) {
 				return true
 			}
 			recordDrop("MEDIUM", "PACKET_FLOOD", "Packet/bandwidth rate exceeded")
 			return false
 		})
 	})
-	relay(clientConn, backendConn, func(n int) bool {
-		e.stats.AddTrafficOut(int64(n), 1)
+	// Egress (Backend -> Client) uses zero-copy Linux splice(2) via io.CopyN on TCPConn!
+	relayFast(clientConn, backendConn, func(n int64) {
+		e.stats.AddTrafficOut(n, 1)
 		if route != nil {
-			atomic.AddInt64(&route.bytesOut, int64(n))
+			atomic.AddInt64(&route.bytesOut, n)
 		}
-		return true
 	})
 	ingress.Wait()
 
@@ -709,6 +727,34 @@ var (
 	initialReadBuffers = sync.Pool{New: func() any { return new([2048]byte) }}
 	relayBuffers       = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
 )
+
+// relayFast transfers TCP streams using io.CopyN, which invokes Linux kernel zero-copy splice(2)
+// via net.TCPConn.ReadFrom while still reporting live bandwidth counters.
+func relayFast(dst, src net.Conn, onBytes func(int64)) int64 {
+	var total int64
+	const chunk = 64 * 1024
+	for {
+		n, err := io.CopyN(dst, src, chunk)
+		if n > 0 {
+			total += n
+			if onBytes != nil {
+				onBytes(n)
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			if conn, ok := dst.(interface{ CloseWrite() error }); ok && conn.CloseWrite() == nil {
+				return total
+			}
+			break
+		}
+		if err != nil {
+			break
+		}
+	}
+	_ = src.Close()
+	_ = dst.Close()
+	return total
+}
 
 func relay(dst, src net.Conn, accept func(int) bool) int64 {
 	buf := relayBuffers.Get().(*[32 * 1024]byte)
@@ -806,20 +852,43 @@ func (e *Engine) reloadLoop() {
 
 // ApplyConfigMutation updates the active configuration, persists it to config.txt, and hot-syncs GeoIP/Kernel/Routes.
 func (e *Engine) ApplyConfigMutation(fn func(*config.Config)) error {
+	prevCfg := e.cfgMgr.Get()
 	e.cfgMgr.Update(fn)
 	cfg := e.cfgMgr.Get()
 
-	// Keep Primary Route #1 synced with config.txt
+	// Keep Primary Route #1 synced with config.txt (including live hot-rebind if FirewallHost/FirewallPort changed)
 	e.routesMu.Lock()
+	var bindErr error
 	for _, r := range e.routes {
 		if r.IsPrimary {
+			prevRoute := r.Route
+			bindChanged := r.ListenHost != cfg.FirewallHost || r.ListenPort != cfg.FirewallPort
 			r.OriginIP = cfg.BackendHost
 			r.OriginPort = cfg.BackendPort
+			r.ListenHost = cfg.FirewallHost
 			r.ListenPort = cfg.FirewallPort
 			if cfg.WebPublicDomain != "" {
 				r.Domain = cfg.WebPublicDomain
 			}
+			if bindChanged && (e.running || e.listener != nil) && r.Enabled {
+				replacement, err := e.bindRouteListener(r)
+				if err != nil {
+					r.Route = prevRoute
+					bindErr = err
+				} else {
+					e.stopRouteListener(r)
+					e.activateRouteListener(r, replacement)
+				}
+			}
 		}
+	}
+	if bindErr != nil {
+		e.routesMu.Unlock()
+		e.cfgMgr.Update(func(c *config.Config) {
+			c.FirewallHost = prevCfg.FirewallHost
+			c.FirewallPort = prevCfg.FirewallPort
+		})
+		return bindErr
 	}
 	_ = e.saveRoutesLocked()
 	e.routesMu.Unlock()

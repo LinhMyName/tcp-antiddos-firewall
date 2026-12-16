@@ -187,6 +187,7 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Name           string `json:"name"`
 			Domain         string `json:"domain"`
+			ListenHost     string `json:"listen_host"`
 			ListenPort     int    `json:"listen_port"`
 			OriginIP       string `json:"origin_ip"`
 			OriginPort     int    `json:"origin_port"`
@@ -198,8 +199,8 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON payload"})
 			return
 		}
-		route, err := s.engine.AddRoute(
-			req.Name, req.Domain, req.ListenPort,
+		route, err := s.engine.AddRouteWithBind(
+			req.Name, req.Domain, req.ListenHost, req.ListenPort,
 			req.OriginIP, req.OriginPort,
 			req.Protocol, req.ProxyProtocol, req.InspectionMode,
 		)
@@ -211,23 +212,24 @@ func (s *Server) handleRoutes(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPatch:
 		var req struct {
-			ID             int    `json:"id"`
-			Name           string `json:"name"`
-			Domain         string `json:"domain"`
-			ListenPort     int    `json:"listen_port"`
-			OriginIP       string `json:"origin_ip"`
-			OriginPort     int    `json:"origin_port"`
-			Protocol       string `json:"protocol"`
-			ProxyProtocol  string `json:"proxy_protocol"`
-			InspectionMode string `json:"inspection_mode"`
-			Enabled        *bool  `json:"enabled"`
+			ID             int     `json:"id"`
+			Name           string  `json:"name"`
+			Domain         string  `json:"domain"`
+			ListenHost     *string `json:"listen_host"`
+			ListenPort     int     `json:"listen_port"`
+			OriginIP       string  `json:"origin_ip"`
+			OriginPort     int     `json:"origin_port"`
+			Protocol       string  `json:"protocol"`
+			ProxyProtocol  string  `json:"proxy_protocol"`
+			InspectionMode string  `json:"inspection_mode"`
+			Enabled        *bool   `json:"enabled"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON payload"})
 			return
 		}
-		route, err := s.engine.UpdateRoute(
-			req.ID, req.Name, req.Domain, req.ListenPort,
+		route, err := s.engine.UpdateRouteWithBind(
+			req.ID, req.Name, req.Domain, req.ListenHost, req.ListenPort,
 			req.OriginIP, req.OriginPort,
 			req.Protocol, req.ProxyProtocol, req.InspectionMode,
 			req.Enabled,
@@ -329,6 +331,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	}
 
 	err := s.engine.ApplyConfigMutation(func(c *config.Config) {
+		if v, ok := req["firewall_host"].(string); ok && strings.TrimSpace(v) != "" {
+			c.FirewallHost = strings.TrimSpace(v)
+		}
+		if v, ok := toInt(req["firewall_port"]); ok && v >= 1 && v <= 65535 {
+			c.FirewallPort = v
+		}
 		if v, ok := req["backend_host"].(string); ok && strings.TrimSpace(v) != "" {
 			c.BackendHost = strings.TrimSpace(v)
 		}

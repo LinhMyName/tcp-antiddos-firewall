@@ -389,14 +389,18 @@
 
             <div class="form-divider"><span>2. ENDPOINT FIREWALL (ĐỊA CHỈ CẤP CHO CLIENT)</span></div>
 
-            <div class="form-row-2">
+            <div class="form-row-3">
               <div class="form-group">
-                <label>DOMAIN / IP FIREWALL PUBLIC</label>
-                <input type="text" id="routeDomainInput" placeholder="VD: anti.tenmien.vn hoặc IP VPS FW" />
+                <label>DOMAIN / IP PUBLIC (HIỂN THỊ)</label>
+                <input type="text" id="routeDomainInput" placeholder="VD: anti.tenmien.vn hoặc IP VPS" />
               </div>
               <div class="form-group">
-                <label>PORT FIREWALL (ĐỂ TRỐNG = TỰ CẤP 20001+)</label>
-                <input type="number" id="routeListenPortInput" placeholder="Auto (20001+) hoặc 14445 / 9999" min="0" max="65535" />
+                <label>BIND IP (GÁN IP CỤ THỂ / 0.0.0.0)</label>
+                <input type="text" id="routeListenHostInput" placeholder="0.0.0.0 (mọi IP) hoặc IP VPS" />
+              </div>
+              <div class="form-group">
+                <label>PORT FIREWALL (1–65535, 0 = AUTO)</label>
+                <input type="number" id="routeListenPortInput" placeholder="VD: 1, 2, 80, 443, 14445" min="0" max="65535" />
               </div>
             </div>
 

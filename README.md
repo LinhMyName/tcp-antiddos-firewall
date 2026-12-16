@@ -36,12 +36,13 @@ Hỗ trợ chạy native đa nền tảng trên cả **Linux VPS** (Ubuntu, Debi
 
 ---
 
-## 🆕 Trạng Thái Cập Nhật (v3.9.0 — Anti-TCPAmp & High-Concurrency Shield)
+## 🆕 Trạng Thái Cập Nhật (v3.9.0 — Anti-TCPAmp, Anti-Lockout & Zero-Copy Engine)
 
-- **Layer 0 — XDP eBPF TCP-Amp & SYN-ACK Reflection Shield (Linux 5.15+):** Chặn 100% gói `TCP SYN+ACK` phản xạ (dạng `tcpamp`) nhắm vào các cổng lắng nghe được bảo vệ (`firewall_port`, `web_port`, các route), chặn toàn cục cờ TCP dị dạng (`NULL`, `SYN+FIN`, `SYN+RST`, `FIN+RST`, `XMAS`, `doff < 5`), giới hạn `SYN` theo từng cổng (`-xdp-tcp-syn-limits` / `tcpamp_syn_limit_per_sec`) và giới hạn toàn cục `SYN+ACK` / `RST` ngay ở tầng card mạng trước `conntrack`.
-- **Layer 1 — Linux Kernel `raw`/`mangle` & Sysctl Hardening:** Tự động cài đặt luật `iptables`/`ip6tables -t raw PREROUTING` chặn `SYN+ACK` phản xạ và cờ TCP rác trước khi chạm `nf_conntrack`, chặn `ctstate INVALID` tại `mangle PREROUTING`, kèm tối ưu `optimize-vps.sh` (`ip_local_port_range=32768 60999`, `tcp_synack_retries=1`, `tcp_rfc1337=1`, `nf_conntrack_max=1048576`).
-- **Tối ưu Proxy Engine chịu tải High-Concurrency:** Bật `TCP_DEFER_ACCEPT` trên Linux (chặn `scan.c` & empty connect flood trước `Accept()`), đóng kết nối bị chặn bằng `SO_LINGER=0` chống tràn `TIME_WAIT`, giới hạn goroutine đồng thời, pool hóa buffer đọc handshake, tối ưu `ClusterDetector`/`SubnetTracker` và rate-limit console log chống nghẽn I/O.
-- **Web Control Plane:** Thêm công tắc bật/tắt `TCP-AMP & SYN-ACK REFLECTION SHIELD` và hiển thị bộ đếm drop XDP L0 thời gian thực.
+- **Layer 0 — XDP eBPF TCP-Amp & SYN-ACK Reflection Shield (Linux 5.15+):** Chặn 100% gói `TCP SYN+ACK` phản xạ (dạng `tcpamp`) nhắm vào các cổng lắng nghe được bảo vệ (`firewall_port`, `web_port`, các route), chặn toàn cục cờ TCP dị dạng (`NULL`, `SYN+FIN`, `SYN+RST`, `FIN+RST`, `XMAS`, `doff < 5`), giới hạn `SYN` theo từng cổng (`-xdp-tcp-syn-limits` / `tcpamp_syn_limit_per_sec`), tự fallback sang generic XDP trên NIC ảo (KVM/virtio/Hyper-V) và tự động bỏ qua cổng quản trị SSH (`fw_safe_ports`).
+- **Bảo vệ chống khóa/sập VPS Linux (Anti-Lockout Guard):** Tự động phát hiện cổng SSH từ `/etc/ssh/sshd_config` + `SSH_CONNECTION` để chèn luật `ACCEPT` đứng đầu `mangle PREROUTING` & XDP `fw_safe_ports`; từ chối ban nhầm IP cục bộ/wildcard (`0.0.0.0/0`, `127.0.0.0/8`, subnet rộng hơn `/16`); chuyển `rp_filter=2` (Loose RPF) trong `optimize-vps.sh` an toàn cho VPS nhiều IP/tunnel; tự nâng `RLIMIT_NOFILE` lên `1,048,576`.
+- **Tự do Custom Bind IP & Port (`1–65535`, không khóa cứng):** Cho phép gán bất kỳ IP (`0.0.0.0`, `::`, hoặc IP cụ thể của từng card mạng) và bất kỳ cổng nào (`1`, `2`, `80`, `443`, `14445`...) cho cả Primary Route #1 lẫn các route phụ, hỗ trợ chạy trùng port trên các IP khác nhau (`IP_A:80` & `IP_B:80`) và hot-rebind trực tiếp không downtime.
+- **Hiệu năng vượt trội trên Linux:** Zero-copy kernel `splice(2)` (`io.CopyN` trên `*net.TCPConn`) cho luồng truyền tải, `SO_REUSEPORT` + `TCP_FASTOPEN` + `TCP_DEFER_ACCEPT` + `TCP_QUICKACK` + `TCP_USER_TIMEOUT` (30s dọn kết nối zombie), `writev` gộp PROXY Protocol v1/v2 + gói đầu tiên trong 1 syscall, `SO_LINGER=0` chống tràn `TIME_WAIT`.
+- **PROXY Protocol v1 & v2 chuẩn hóa:** Tự chuẩn hóa IPv4-mapped IPv6 trên dual-stack Linux, kèm hướng dẫn & bộ parser Auto-Detect `off`/`v1`/`v2` hoàn chỉnh cho Java (`network.ProxyProtocol`), C#, Node.js, Go, Python, Nginx, HAProxy, `go-mmproxy` tại [`HUONG_DAN.md`](HUONG_DAN.md).
 
 ---
 
@@ -77,7 +78,7 @@ Hỗ trợ chạy native đa nền tảng trên cả **Linux VPS** (Ubuntu, Debi
    - **Linux:** Tự động tạo hash table **`ipset`** và chèn vào `mangle PREROUTING` để drop packet ở tốc độ $O(1)$ ngay tại card mạng.
    - **Windows:** Tự động gọi `netsh advfirewall` để drop ở mức Network Driver.
 10. **Tối ưu Game Ping:** Tích hợp `TCP_NODELAY` (vô hiệu hóa Nagle) và `TCPKeepAlive`, giảm thiểu tối đa độ trễ cho game thủ.
-11. **PROXY Protocol v1 & v2 (Real Client IP Forwarding):** Tùy chọn chuyển tiếp IP và Port gốc của người chơi/khách về Server Game backend qua chuẩn HAProxy PROXY Protocol. Giúp Server Game biết chính xác IP kết nối mà không bị lộ IP thật ra ngoài Internet.
+11. **PROXY Protocol v1 & v2 (Real Client IP Forwarding):** Tùy chọn chuyển tiếp IP và Port gốc của người chơi/khách về Server Game backend qua chuẩn HAProxy PROXY Protocol (`off` / `v1` Text ASCII / `v2` Binary 28B IPv4 & 52B IPv6, cấu hình toàn cục hoặc theo từng Route). Xem hướng dẫn khớp cấu hình & code mẫu Auto-Detect `v1`/`v2` (Java, C#, Node.js, Go, Python, Nginx, HAProxy, `go-mmproxy`) tại mục **2.1** trong [`HUONG_DAN.md`](HUONG_DAN.md#21-cấu-hình-đẩy-ip-gốc-của-người-chơi-về-server-backend-proxy-protocol-v1--v2).
 12. **GeoIP & International Traffic Blocker (Only IN & OUT theo Quốc gia):**
     - Hỗ trợ khóa toàn bộ kết nối Quốc tế cả 2 chiều **Inbound (Vào)** và **Outbound (Ra)** (`geoip_direction=both`, `in`, `out`).
     - Chỉ cho phép **Việt Nam (`VN`)** hoặc một vài quốc gia chỉ định (`VN,SG,JP,KR,US...`).

@@ -31,10 +31,11 @@ type Route struct {
 	ID             int    `json:"id"`
 	Name           string `json:"name"`
 	Domain         string `json:"domain"`
-	ListenPort     int    `json:"listen_port"`
+	ListenHost     string `json:"listen_host"` // Custom bind IP (empty = inherit firewall_host, e.g. 0.0.0.0, ::, or specific VPS IP)
+	ListenPort     int    `json:"listen_port"` // Any TCP port 1..65535 (including 1, 2, 80, 443, etc.)
 	OriginIP       string `json:"origin_ip"`
 	OriginPort     int    `json:"origin_port"`
-	Protocol       string `json:"protocol"`        // "TCP", "TCP+SYN", "GAME-NRO"
+	Protocol       string `json:"protocol"`        // "TCP", "TCP+SYN", "GAME-NRO", "RAW-TCP"
 	ProxyProtocol  string `json:"proxy_protocol"`  // "inherit", "off", "v1", "v2"
 	InspectionMode string `json:"inspection_mode"` // "standard", "strict_game", "l4_fast"
 	Enabled        bool   `json:"enabled"`
@@ -66,6 +67,47 @@ type route struct {
 	stopListener chan struct{}
 }
 
+func effectiveBindHost(listenHost, fallback string) string {
+	h := strings.TrimSpace(listenHost)
+	if h == "" {
+		h = strings.TrimSpace(fallback)
+	}
+	if h == "" {
+		return "0.0.0.0"
+	}
+	return h
+}
+
+func isWildcardBindHost(host string) bool {
+	h := strings.TrimSpace(host)
+	return h == "" || h == "0.0.0.0" || h == "::" || h == "*"
+}
+
+func bindConflicts(hostA string, portA int, hostB string, portB int) bool {
+	if portA <= 0 || portB <= 0 || portA != portB {
+		return false
+	}
+	if isWildcardBindHost(hostA) || isWildcardBindHost(hostB) {
+		return true
+	}
+	ipA, ipB := net.ParseIP(hostA), net.ParseIP(hostB)
+	if ipA != nil && ipB != nil {
+		return ipA.Equal(ipB)
+	}
+	return strings.EqualFold(strings.TrimSpace(hostA), strings.TrimSpace(hostB))
+}
+
+func validateBindHost(host string) (string, error) {
+	h := strings.TrimSpace(host)
+	if h == "" || h == "*" {
+		return "", nil
+	}
+	if net.ParseIP(h) == nil {
+		return "", fmt.Errorf("invalid bind IP address %q (use 0.0.0.0, ::, or a specific IP)", host)
+	}
+	return h, nil
+}
+
 // Snapshot returns a clean copy of the route with atomic counters populated for JSON output.
 func (r *route) Snapshot(defaultHost string) Route {
 	r.statusMu.RLock()
@@ -76,9 +118,13 @@ func (r *route) Snapshot(defaultHost string) Route {
 	}
 	dom := strings.TrimSpace(r.Domain)
 	if dom == "" {
-		dom = defaultHost
+		if lh := strings.TrimSpace(r.ListenHost); lh != "" && !isWildcardBindHost(lh) {
+			dom = lh
+		} else {
+			dom = defaultHost
+		}
 	}
-	if dom == "" || dom == "0.0.0.0" {
+	if dom == "" || dom == "0.0.0.0" || dom == "::" {
 		dom = "127.0.0.1"
 	}
 
@@ -103,7 +149,7 @@ func (e *Engine) initRoutes() {
 	defaultDom := cfg.WebPublicDomain
 	if defaultDom == "" {
 		defaultDom = cfg.FirewallHost
-		if defaultDom == "0.0.0.0" || defaultDom == "" {
+		if defaultDom == "0.0.0.0" || defaultDom == "" || defaultDom == "::" {
 			defaultDom = "fw.edge-node.vn"
 		}
 	}
@@ -123,6 +169,7 @@ func (e *Engine) initRoutes() {
 			ID:             sr.ID,
 			Name:           sr.Name,
 			Domain:         sr.Domain,
+			ListenHost:     sr.ListenHost,
 			ListenPort:     sr.ListenPort,
 			OriginIP:       sr.OriginIP,
 			OriginPort:     sr.OriginPort,
@@ -137,6 +184,7 @@ func (e *Engine) initRoutes() {
 		if r.ID == 1 || r.IsPrimary {
 			r.ID = 1
 			r.IsPrimary = true
+			r.ListenHost = cfg.FirewallHost
 			r.ListenPort = cfg.FirewallPort
 			r.OriginIP = cfg.BackendHost
 			r.OriginPort = cfg.BackendPort
@@ -150,6 +198,7 @@ func (e *Engine) initRoutes() {
 			ID:             1,
 			Name:           "Primary Game Core #1",
 			Domain:         defaultDom,
+			ListenHost:     cfg.FirewallHost,
 			ListenPort:     cfg.FirewallPort,
 			OriginIP:       cfg.BackendHost,
 			OriginPort:     cfg.BackendPort,
@@ -184,29 +233,34 @@ func (e *Engine) saveRoutesLocked() error {
 	return os.WriteFile(e.routesFilePath(), data, 0644)
 }
 
-func (e *Engine) allocateNextPortLocked(preferred int) int {
-	used := make(map[int]bool)
+func (e *Engine) allocateNextPortLocked(preferred int, bindHost string) int {
 	cfg := e.cfgMgr.Get()
-	if cfg.WebPort > 0 {
-		used[cfg.WebPort] = true
-	}
-	for _, r := range e.routes {
-		used[r.ListenPort] = true
-	}
-	if preferred > 0 && !used[preferred] {
+	if preferred >= 1 && preferred <= 65535 {
 		return preferred
 	}
-	for p := 20001; p < 65000; p++ {
-		if !used[p] {
+	for p := 20001; p <= 65000; p++ {
+		conflict := false
+		if cfg.WebEnabled && bindConflicts(bindHost, p, cfg.WebHost, cfg.WebPort) {
+			conflict = true
+		}
+		if !conflict {
+			for _, r := range e.routes {
+				if bindConflicts(bindHost, p, effectiveBindHost(r.ListenHost, cfg.FirewallHost), r.ListenPort) {
+					conflict = true
+					break
+				}
+			}
+		}
+		if !conflict {
 			return p
 		}
 	}
 	return 20001
 }
 
-// startRouteListener starts the TCP listener for a secondary route.
+// startRouteListener starts the TCP listener for a route (primary or secondary).
 func (e *Engine) startRouteListener(r *route) error {
-	if r.IsPrimary || !r.Enabled || r.listener != nil {
+	if !r.Enabled || r.listener != nil {
 		return nil
 	}
 	ln, err := e.bindRouteListener(r)
@@ -219,10 +273,7 @@ func (e *Engine) startRouteListener(r *route) error {
 
 func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
 	cfg := e.cfgMgr.Get()
-	bindHost := cfg.FirewallHost
-	if bindHost == "" {
-		bindHost = "0.0.0.0"
-	}
+	bindHost := effectiveBindHost(r.ListenHost, cfg.FirewallHost)
 	addr := net.JoinHostPort(bindHost, strconv.Itoa(r.ListenPort))
 	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
 	if !cfg.LayerHalfOpenEnabled || deferSec < 0 {
@@ -230,6 +281,9 @@ func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
 	}
 	ln, err := listenTCP(addr, deferSec)
 	if err != nil {
+		if r.ListenPort < 1024 {
+			return nil, fmt.Errorf("failed to bind route #%d on privileged port %s (run as root or grant cap_net_bind_service): %w", r.ID, addr, err)
+		}
 		return nil, fmt.Errorf("failed to bind route #%d on %s: %w", r.ID, addr, err)
 	}
 	return ln, nil
@@ -237,6 +291,9 @@ func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
 
 func (e *Engine) activateRouteListener(r *route, ln net.Listener) {
 	r.listener = ln
+	if r.IsPrimary {
+		e.listener = ln
+	}
 	r.stopListener = make(chan struct{})
 	stopCh := r.stopListener
 
@@ -268,6 +325,9 @@ func (e *Engine) stopRouteListener(r *route) {
 		r.stopListener = nil
 	}
 	if r.listener != nil {
+		if r.IsPrimary && e.listener == r.listener {
+			e.listener = nil
+		}
 		_ = r.listener.Close()
 		r.listener = nil
 	}
@@ -291,27 +351,44 @@ func (e *Engine) GetRoutes() []Route {
 	return out
 }
 
-// AddRoute provisions a new Firewall Endpoint linked to an Origin Server.
+// AddRoute provisions a new Firewall Endpoint inheriting the default firewall_host bind IP.
 func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string) (Route, error) {
+	return e.AddRouteWithBind(name, domain, "", listenPort, originIP, originPort, protocol, proxyProto, inspectionMode)
+}
+
+// AddRouteWithBind provisions a new Firewall Endpoint bound to any custom IP and any TCP port (1..65535).
+func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string) (Route, error) {
 	originIP = strings.TrimSpace(originIP)
 	if originIP == "" || originPort <= 0 || originPort > 65535 {
-		return Route{}, fmt.Errorf("invalid origin server IP or port")
+		return Route{}, fmt.Errorf("invalid origin server IP or port (must be 1..65535)")
+	}
+	if listenPort < 0 || listenPort > 65535 {
+		return Route{}, fmt.Errorf("invalid listen port %d (must be 0 for auto or 1..65535)", listenPort)
+	}
+	cleanHost, err := validateBindHost(listenHost)
+	if err != nil {
+		return Route{}, err
 	}
 
 	e.routesMu.Lock()
 	defer e.routesMu.Unlock()
 
 	cfg := e.cfgMgr.Get()
-	if listenPort == cfg.WebPort {
-		return Route{}, fmt.Errorf("listen port %d conflicts with Web Control Plane port", listenPort)
-	}
-	for _, existing := range e.routes {
-		if listenPort > 0 && existing.ListenPort == listenPort {
-			return Route{}, fmt.Errorf("firewall port %d is already allocated to route '%s'", listenPort, existing.Name)
+	effHost := effectiveBindHost(cleanHost, cfg.FirewallHost)
+
+	if listenPort > 0 {
+		if cfg.WebEnabled && bindConflicts(effHost, listenPort, cfg.WebHost, cfg.WebPort) {
+			return Route{}, fmt.Errorf("listen %s:%d conflicts with Web Control Plane on %s:%d", effHost, listenPort, cfg.WebHost, cfg.WebPort)
+		}
+		for _, existing := range e.routes {
+			exHost := effectiveBindHost(existing.ListenHost, cfg.FirewallHost)
+			if bindConflicts(effHost, listenPort, exHost, existing.ListenPort) {
+				return Route{}, fmt.Errorf("firewall bind %s:%d conflicts with route '%s' (%s:%d)", effHost, listenPort, existing.Name, exHost, existing.ListenPort)
+			}
 		}
 	}
 
-	finalPort := e.allocateNextPortLocked(listenPort)
+	finalPort := e.allocateNextPortLocked(listenPort, effHost)
 	maxID := 0
 	for _, r := range e.routes {
 		if r.ID > maxID {
@@ -323,12 +400,14 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 		name = fmt.Sprintf("Protected Node #%d", maxID+1)
 	}
 	if strings.TrimSpace(domain) == "" {
-		domain = cfg.WebPublicDomain
-		if domain == "" {
+		if cleanHost != "" && !isWildcardBindHost(cleanHost) {
+			domain = cleanHost
+		} else if cfg.WebPublicDomain != "" {
+			domain = cfg.WebPublicDomain
+		} else if cfg.FirewallHost != "" && !isWildcardBindHost(cfg.FirewallHost) {
 			domain = cfg.FirewallHost
-			if domain == "0.0.0.0" || domain == "" {
-				domain = "fw.edge-node.vn"
-			}
+		} else {
+			domain = "fw.edge-node.vn"
 		}
 	}
 	if protocol == "" {
@@ -345,6 +424,7 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 		ID:             maxID + 1,
 		Name:           strings.TrimSpace(name),
 		Domain:         strings.TrimSpace(domain),
+		ListenHost:     cleanHost,
 		ListenPort:     finalPort,
 		OriginIP:       originIP,
 		OriginPort:     originPort,
@@ -357,7 +437,7 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 	}, originStatus: "ONLINE",
 	}
 
-	if e.listener != nil {
+	if e.running {
 		if err := e.startRouteListener(newRoute); err != nil {
 			return Route{}, err
 		}
@@ -372,14 +452,35 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 	routeID := newRoute.ID
 
 	go func() {
+		e.syncGeoIP()
 		e.syncTCPAmp()
 		_, _ = e.PingOrigin(routeID)
 	}()
 	return snap, nil
 }
 
-// UpdateRoute modifies an existing route or toggles its ON/OFF status.
+// UpdateRoute modifies an existing route while keeping its current ListenHost.
 func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string, enabled *bool) (Route, error) {
+	return e.UpdateRouteWithBind(id, name, domain, nil, listenPort, originIP, originPort, protocol, proxyProto, inspectionMode, enabled)
+}
+
+// UpdateRouteWithBind modifies ANY route (including Primary Route #1) with custom ListenHost and custom ListenPort (1..65535),
+// performing safe zero-downtime hot-rebind with automatic rollback if the new IP:port fails to bind.
+func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string, enabled *bool) (Route, error) {
+	if listenPort < 0 || listenPort > 65535 {
+		return Route{}, fmt.Errorf("invalid listen port %d (must be 1..65535)", listenPort)
+	}
+	var newBindHost string
+	var hasNewBindHost bool
+	if listenHost != nil {
+		cleanHost, err := validateBindHost(*listenHost)
+		if err != nil {
+			return Route{}, err
+		}
+		newBindHost = cleanHost
+		hasNewBindHost = true
+	}
+
 	e.routesMu.Lock()
 	defer e.routesMu.Unlock()
 
@@ -393,18 +494,38 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 	if target == nil {
 		return Route{}, fmt.Errorf("route #%d not found", id)
 	}
+
+	cfg := e.cfgMgr.Get()
 	previous := target.Route
-	portChanged := false
+	bindChanged := false
+
+	desiredHost := target.ListenHost
+	if hasNewBindHost && newBindHost != target.ListenHost {
+		desiredHost = newBindHost
+		bindChanged = true
+	}
+	desiredPort := target.ListenPort
 	if listenPort > 0 && listenPort != target.ListenPort {
+		desiredPort = listenPort
+		bindChanged = true
+	}
+
+	if bindChanged {
+		effDesiredHost := effectiveBindHost(desiredHost, cfg.FirewallHost)
+		if cfg.WebEnabled && bindConflicts(effDesiredHost, desiredPort, cfg.WebHost, cfg.WebPort) {
+			return Route{}, fmt.Errorf("listen %s:%d conflicts with Web Control Plane on %s:%d", effDesiredHost, desiredPort, cfg.WebHost, cfg.WebPort)
+		}
 		for _, other := range e.routes {
-			if other.ID != id && other.ListenPort == listenPort {
-				return Route{}, fmt.Errorf("port %d is already in use by %s", listenPort, other.Name)
+			if other.ID == id {
+				continue
+			}
+			exHost := effectiveBindHost(other.ListenHost, cfg.FirewallHost)
+			if bindConflicts(effDesiredHost, desiredPort, exHost, other.ListenPort) {
+				return Route{}, fmt.Errorf("bind %s:%d is already in use by %s (%s:%d)", effDesiredHost, desiredPort, other.Name, exHost, other.ListenPort)
 			}
 		}
-		if !target.IsPrimary {
-			target.ListenPort = listenPort
-			portChanged = true
-		}
+		target.ListenHost = desiredHost
+		target.ListenPort = desiredPort
 	}
 
 	if strings.TrimSpace(name) != "" {
@@ -432,19 +553,10 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 		target.Enabled = *enabled
 	}
 
-	// Sync primary route changes back to config.txt
-	if target.IsPrimary {
-		e.cfgMgr.Update(func(c *config.Config) {
-			c.BackendHost = target.OriginIP
-			c.BackendPort = target.OriginPort
-			if target.ProxyProtocol != "" && target.ProxyProtocol != "inherit" {
-				c.ProxyProtocol = target.ProxyProtocol
-			}
-		})
-		_ = e.cfgMgr.Save()
-	} else if e.listener != nil {
+	// Safe zero-downtime hot-rebind for BOTH Primary Route #1 and secondary routes when engine is running
+	if e.running || e.listener != nil {
 		var replacement net.Listener
-		if target.Enabled && (portChanged || target.listener == nil) {
+		if target.Enabled && (bindChanged || target.listener == nil) {
 			var err error
 			replacement, err = e.bindRouteListener(target)
 			if err != nil {
@@ -452,13 +564,32 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 				return Route{}, err
 			}
 		}
-		if !target.Enabled || portChanged {
+		if !target.Enabled || bindChanged {
 			e.stopRouteListener(target)
 		}
 		if replacement != nil {
 			e.activateRouteListener(target, replacement)
 		}
 	}
+
+	// Sync primary route changes back to config.txt
+	if target.IsPrimary {
+		e.cfgMgr.Update(func(c *config.Config) {
+			if target.ListenHost != "" {
+				c.FirewallHost = target.ListenHost
+			} else if hasNewBindHost {
+				c.FirewallHost = "0.0.0.0"
+			}
+			c.FirewallPort = target.ListenPort
+			c.BackendHost = target.OriginIP
+			c.BackendPort = target.OriginPort
+			if target.ProxyProtocol != "" && target.ProxyProtocol != "inherit" {
+				c.ProxyProtocol = target.ProxyProtocol
+			}
+		})
+		_ = e.cfgMgr.Save()
+	}
+
 	if strings.TrimSpace(originIP) != "" {
 		if parsedIP := net.ParseIP(target.OriginIP); parsedIP != nil {
 			_ = e.acl.AddWhitelist(parsedIP.String())
@@ -467,7 +598,10 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 
 	_ = e.saveRoutesLocked()
 	snap := target.Snapshot(target.Domain)
-	go e.syncTCPAmp()
+	go func() {
+		e.syncGeoIP()
+		e.syncTCPAmp()
+	}()
 	return snap, nil
 }
 
@@ -480,7 +614,7 @@ func (e *Engine) DeleteRoute(id int) error {
 	for i, r := range e.routes {
 		if r.ID == id {
 			if r.IsPrimary {
-				return fmt.Errorf("cannot delete Primary Route #1 (edit its Origin IP/Port instead)")
+				return fmt.Errorf("cannot delete Primary Route #1 (edit its Bind IP/Port or Origin instead)")
 			}
 			idx = i
 			e.stopRouteListener(r)
@@ -493,7 +627,10 @@ func (e *Engine) DeleteRoute(id int) error {
 
 	e.routes = append(e.routes[:idx], e.routes[idx+1:]...)
 	err := e.saveRoutesLocked()
-	go e.syncTCPAmp()
+	go func() {
+		e.syncGeoIP()
+		e.syncTCPAmp()
+	}()
 	return err
 }
 

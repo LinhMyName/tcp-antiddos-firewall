@@ -79,10 +79,12 @@ func getEndpoints(clientConn net.Conn, backendConn net.Conn) (*net.TCPAddr, *net
 func buildProxyV1(clientConn net.Conn, backendConn net.Conn) []byte {
 	srcTCP, dstTCP := getEndpoints(clientConn, backendConn)
 
-	srcIPv4 := srcTCP.IP.To4()
-	dstIPv4 := dstTCP.IP.To4()
-
-	if srcIPv4 != nil && dstIPv4 != nil {
+	if srcIPv4 := srcTCP.IP.To4(); srcIPv4 != nil {
+		dstIPv4 := dstTCP.IP.To4()
+		if dstIPv4 == nil {
+			// Avoid emitting mixed TCP6 ::ffff:x.x.x.x headers when an IPv4 client hits a dual-stack listener.
+			dstIPv4 = net.IPv4(127, 0, 0, 1).To4()
+		}
 		return []byte(fmt.Sprintf("PROXY TCP4 %s %s %d %d\r\n",
 			srcIPv4.String(), dstIPv4.String(), srcTCP.Port, dstTCP.Port))
 	}
@@ -101,10 +103,11 @@ func buildProxyV1(clientConn net.Conn, backendConn net.Conn) []byte {
 func buildProxyV2(clientConn net.Conn, backendConn net.Conn) []byte {
 	srcTCP, dstTCP := getEndpoints(clientConn, backendConn)
 
-	srcIPv4 := srcTCP.IP.To4()
-	dstIPv4 := dstTCP.IP.To4()
-
-	if srcIPv4 != nil && dstIPv4 != nil {
+	if srcIPv4 := srcTCP.IP.To4(); srcIPv4 != nil {
+		dstIPv4 := dstTCP.IP.To4()
+		if dstIPv4 == nil {
+			dstIPv4 = net.IPv4(127, 0, 0, 1).To4()
+		}
 		// IPv4: 16 bytes header + 12 bytes address = 28 bytes
 		buf := make([]byte, 28)
 		copy(buf[0:12], v2Signature)

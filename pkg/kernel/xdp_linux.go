@@ -57,17 +57,21 @@ type xdpTCPGlobalConfig struct {
 }
 
 type linuxXDP struct {
-	objects     *ebpf.Collection
-	link        link.Link
-	device      string
-	mode        string
-	activePorts map[uint16]struct{}
+	objects         *ebpf.Collection
+	link            link.Link
+	device          string
+	mode            string
+	activePorts     map[uint16]struct{}
+	activeSafePorts map[uint16]struct{}
 }
 
 func attachXDP(device string, generic bool, limits map[uint16]uint32, tcpCfg XDPTCPConfig) (xdpFilter, error) {
 	nic, err := net.InterfaceByName(device)
 	if err != nil {
 		return nil, err
+	}
+	if nic.Flags&net.FlagLoopback != 0 {
+		return nil, fmt.Errorf("refusing to attach XDP to loopback interface %s", device)
 	}
 	if len(nic.HardwareAddr) != 6 {
 		return nil, fmt.Errorf("XDP filter expects an Ethernet interface")
@@ -88,16 +92,27 @@ func attachXDP(device string, generic bool, limits map[uint16]uint32, tcpCfg XDP
 		Interface: nic.Index,
 		Flags:     flags,
 	})
+	if err != nil && !generic {
+		// Safe fallback to generic XDP on virtual/cloud NICs (virtio-net, Hyper-V, Xen) lacking native XDP.
+		fmt.Printf("[XDP] Native mode unavailable on %s (%v); falling back to generic XDP\n", device, err)
+		mode = "generic"
+		attachment, err = link.AttachXDP(link.XDPOptions{
+			Program:   objects.Programs["firewall_xdp"],
+			Interface: nic.Index,
+			Flags:     link.XDPGenericMode,
+		})
+	}
 	if err != nil {
 		objects.Close()
 		return nil, fmt.Errorf("attach %s XDP to %s: %w", mode, device, err)
 	}
 	x := &linuxXDP{
-		objects:     objects,
-		link:        attachment,
-		device:      device,
-		mode:        mode,
-		activePorts: make(map[uint16]struct{}),
+		objects:         objects,
+		link:            attachment,
+		device:          device,
+		mode:            mode,
+		activePorts:     make(map[uint16]struct{}),
+		activeSafePorts: make(map[uint16]struct{}),
 	}
 	if tcpCfg.Enabled {
 		for p := range tcpCfg.ProtectedPorts {
@@ -105,6 +120,11 @@ func attachXDP(device string, generic bool, limits map[uint16]uint32, tcpCfg XDP
 		}
 		for p := range tcpCfg.StrictSynPorts {
 			x.activePorts[p] = struct{}{}
+		}
+	}
+	for _, p := range tcpCfg.SafePorts {
+		if p > 0 {
+			x.activeSafePorts[p] = struct{}{}
 		}
 	}
 	return x, nil
@@ -126,7 +146,7 @@ func loadXDP(limits map[uint16]uint32, tcpCfg ...XDPTCPConfig) (*ebpf.Collection
 		}
 	}
 	if len(tcpCfg) > 0 {
-		if err := applyXDPTCPConfig(objects, tcpCfg[0], nil); err != nil {
+		if err := applyXDPTCPConfig(objects, tcpCfg[0], nil, nil); err != nil {
 			objects.Close()
 			return nil, err
 		}
@@ -134,11 +154,33 @@ func loadXDP(limits map[uint16]uint32, tcpCfg ...XDPTCPConfig) (*ebpf.Collection
 	return objects, nil
 }
 
-func applyXDPTCPConfig(objects *ebpf.Collection, cfg XDPTCPConfig, prevPorts map[uint16]struct{}) error {
+func applyXDPTCPConfig(objects *ebpf.Collection, cfg XDPTCPConfig, prevPorts, prevSafe map[uint16]struct{}) error {
 	globalMap := objects.Maps["fw_tcp_global"]
 	portMap := objects.Maps["fw_tcp_ports"]
+	safeMap := objects.Maps["fw_safe_ports"]
 	if globalMap == nil || portMap == nil {
 		return nil
+	}
+
+	if safeMap != nil {
+		desiredSafe := make(map[uint16]struct{}, len(cfg.SafePorts))
+		for _, p := range cfg.SafePorts {
+			if p > 0 {
+				desiredSafe[p] = struct{}{}
+			}
+		}
+		for p := range prevSafe {
+			if _, keep := desiredSafe[p]; !keep {
+				if err := safeMap.Delete(p); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+					return fmt.Errorf("remove XDP safe port %d: %w", p, err)
+				}
+			}
+		}
+		for p := range desiredSafe {
+			if err := safeMap.Put(p, uint8(1)); err != nil {
+				return fmt.Errorf("set XDP safe port %d: %w", p, err)
+			}
+		}
 	}
 
 	var g xdpTCPGlobalConfig
@@ -190,7 +232,7 @@ func applyXDPTCPConfig(objects *ebpf.Collection, cfg XDPTCPConfig, prevPorts map
 }
 
 func (x *linuxXDP) syncTCP(cfg XDPTCPConfig) error {
-	if err := applyXDPTCPConfig(x.objects, cfg, x.activePorts); err != nil {
+	if err := applyXDPTCPConfig(x.objects, cfg, x.activePorts, x.activeSafePorts); err != nil {
 		return err
 	}
 	x.activePorts = make(map[uint16]struct{})
@@ -200,6 +242,12 @@ func (x *linuxXDP) syncTCP(cfg XDPTCPConfig) error {
 		}
 		for p := range cfg.StrictSynPorts {
 			x.activePorts[p] = struct{}{}
+		}
+	}
+	x.activeSafePorts = make(map[uint16]struct{})
+	for _, p := range cfg.SafePorts {
+		if p > 0 {
+			x.activeSafePorts[p] = struct{}{}
 		}
 	}
 	return nil

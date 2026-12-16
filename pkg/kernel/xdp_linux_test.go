@@ -104,12 +104,14 @@ func TestXDPTCPAmpDefense(t *testing.T) {
 	}
 	const fwPort = 9999
 	const randomPort = 45000
+	const sshPort = 22
 	tcpCfg := XDPTCPConfig{
 		Enabled:        true,
 		DropInvalidTCP: true,
 		SynAckGlobal:   1,
 		RstGlobal:      1,
 		ProtectedPorts: map[uint16]uint32{fwPort: 1},
+		SafePorts:      []uint16{sshPort},
 	}
 	objects, err := loadXDP(nil, tcpCfg)
 	if err != nil {
@@ -194,11 +196,23 @@ func TestXDPTCPAmpDefense(t *testing.T) {
 	}
 
 	filter := &linuxXDP{objects: objects}
+
+	// 7. Safe management port (SSH) MUST bypass XDP IP bans to prevent Linux VPS lockout
+	if err := updateXDPBan(filter, v4.String(), true); err != nil {
+		t.Fatal(err)
+	}
+	requireAction("banned IP blocked on protected port", tcpTestFrame(v4, fwPort, 0x10, 5), drop)
+	requireAction("banned IP still allowed on SSH safe port", tcpTestFrame(v4, sshPort, 0x02, 5), pass)
+	if err := updateXDPBan(filter, v4.String(), false); err != nil {
+		t.Fatal(err)
+	}
+
 	status, err := filter.status()
 	if err != nil {
 		t.Fatalf("status error: %v", err)
 	}
-	if status.InvalidTCP != 6 ||
+	if status.Banned != 1 ||
+		status.InvalidTCP != 6 ||
 		status.TCPSynAckDropped != uint64(2+globalSynAckDrops) ||
 		status.TCPSynRateLimited != uint64(synDrops) ||
 		status.TCPRstRateLimited != uint64(rstDrops) {

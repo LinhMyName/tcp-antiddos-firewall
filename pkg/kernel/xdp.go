@@ -21,6 +21,7 @@ type XDPTCPConfig struct {
 	RstGlobal      uint32
 	ProtectedPorts map[uint16]uint32 // dst port -> per-port SYN pps cap (0 = drop SYN+ACK only, no SYN cap)
 	StrictSynPorts map[uint16]uint32 // dst port -> explicit SYN pps cap (0 = drop all SYN on port)
+	SafePorts      []uint16          // management ports (e.g. SSH) that ALWAYS bypass XDP drops
 }
 
 // ParseXDPLimits parses comma-separated destination port:packets/second pairs.

@@ -1,16 +1,20 @@
 package kernel
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-// Blocker interfaces with OS packet filtering (Windows Firewall or Linux ipset/iptables).
+// Blocker interfaces with OS packet filtering (Windows Firewall or Linux ipset/iptables/XDP).
 type Blocker struct {
 	mu           sync.Mutex
 	enabled      bool
@@ -20,6 +24,7 @@ type Blocker struct {
 	useIPSet6    bool
 	useNetSet6   bool
 	banTTL       time.Duration
+	safePorts    []int
 	blockedRules map[string]blockedRule
 	xdp          xdpFilter
 }
@@ -34,6 +39,7 @@ func New(enabled bool) *Blocker {
 	b := &Blocker{
 		enabled:      enabled,
 		banTTL:       24 * time.Hour,
+		safePorts:    DetectSSHPorts(),
 		blockedRules: make(map[string]blockedRule),
 	}
 
@@ -46,6 +52,66 @@ func New(enabled bool) *Blocker {
 
 	go b.cleanupLoop()
 	return b
+}
+
+// DetectSSHPorts inspects SSH_CONNECTION and /etc/ssh/sshd_config on Linux to protect active SSH ports from lockout.
+func DetectSSHPorts() []int {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	found := make(map[int]struct{})
+	if sshConn := strings.Fields(os.Getenv("SSH_CONNECTION")); len(sshConn) >= 4 {
+		if p, err := strconv.Atoi(sshConn[3]); err == nil && p > 0 && p <= 65535 {
+			found[p] = struct{}{}
+		}
+	}
+	if f, err := os.Open("/etc/ssh/sshd_config"); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) >= 2 && strings.EqualFold(fields[0], "Port") {
+				if p, err := strconv.Atoi(fields[1]); err == nil && p > 0 && p <= 65535 {
+					found[p] = struct{}{}
+				}
+			}
+		}
+		_ = f.Close()
+	}
+	if len(found) == 0 {
+		found[22] = struct{}{}
+	}
+	ports := make([]int, 0, len(found))
+	for p := range found {
+		ports = append(ports, p)
+	}
+	slices.Sort(ports)
+	return ports
+}
+
+// SafePorts returns the management TCP ports (e.g., SSH) protected from kernel/XDP lockout.
+func (b *Blocker) SafePorts() []int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]int, len(b.safePorts))
+	copy(out, b.safePorts)
+	return out
+}
+
+// SafePortsUint16 returns management ports as uint16 slice for XDP configuration.
+func (b *Blocker) SafePortsUint16() []uint16 {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := make([]uint16, 0, len(b.safePorts))
+	for _, p := range b.safePorts {
+		if p > 0 && p <= 65535 {
+			out = append(out, uint16(p))
+		}
+	}
+	return out
 }
 
 // HasAdminRights returns true if current process can manipulate OS firewall.
@@ -83,6 +149,28 @@ func (b *Blocker) ActiveRuleCount() int {
 	return len(b.blockedRules)
 }
 
+// validateSafeBanTarget refuses self-bricking bans (loopback, unspecified, link-local, or overly broad CIDRs).
+func validateSafeBanTarget(target string) (string, error) {
+	prefix, err := parseBanTarget(target)
+	if err != nil {
+		return "", err
+	}
+	addr := prefix.Addr()
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return "", fmt.Errorf("refusing to kernel-ban protected local/unspecified address %s", prefix)
+	}
+	if addr.Is4() && prefix.Bits() < 16 {
+		return "", fmt.Errorf("refusing to kernel-ban overly broad IPv4 subnet %s (minimum /16)", prefix)
+	}
+	if addr.Is6() && prefix.Bits() < 48 {
+		return "", fmt.Errorf("refusing to kernel-ban overly broad IPv6 subnet %s (minimum /48)", prefix)
+	}
+	if prefix.Bits() == addr.BitLen() {
+		return addr.String(), nil
+	}
+	return prefix.String(), nil
+}
+
 // BlockIP adds an OS-level kernel drop rule for the IP or subnet.
 func (b *Blocker) BlockIP(target string, _ string) error {
 	b.mu.Lock()
@@ -92,7 +180,7 @@ func (b *Blocker) BlockIP(target string, _ string) error {
 		return nil
 	}
 
-	target, err := normalizeBanTarget(target)
+	target, err := validateSafeBanTarget(target)
 	if err != nil {
 		return err
 	}
@@ -187,6 +275,7 @@ func (b *Blocker) ClearAllAntiDDoSRules() {
 		b.clearLinuxTCPAmpRules()
 		b.clearLinuxBans("iptables", "", b.useIPSet, b.useNetSet)
 		b.clearLinuxBans("ip6tables", "6", b.useIPSet6, b.useNetSet6)
+		b.clearLinuxSafeRules()
 		if b.useIPSet || b.useNetSet {
 			_ = exec.Command("ipset", "flush", "antiddos_geo_allow").Run()
 		}
@@ -201,13 +290,13 @@ func (b *Blocker) clearLinuxBans(iptables, suffix string, ipSet, netSet bool) {
 		_ = exec.Command("ipset", "flush", "antiddos_subnets"+suffix).Run()
 	}
 	if !ipSet || !netSet {
-		rules := fmt.Sprintf("%s -t mangle -S PREROUTING | grep 'AntiDDoS' | sed 's/-A/-D/' | while read line; do %s -t mangle $line; done", iptables, iptables)
-		_ = exec.Command("bash", "-c", rules).Run()
+		deleteIptablesRulesByComment(iptables, "mangle", "PREROUTING", "AntiDDoS")
 	}
 }
 
 // SyncGeoIPKernelRules configures OS-level ipset/iptables rules for Inbound and Outbound country filtering on Linux.
-func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, firewallPort int, allowedCIDRs []string, extraAllowed []string) bool {
+// It applies inbound filtering only to protectedPorts (never SSH or loopback) and preserves ESTABLISHED/loopback outbound.
+func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, protectedPorts []int, allowedCIDRs []string, extraAllowed []string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.hasAdmin || runtime.GOOS != "linux" || (!b.useIPSet && !b.useNetSet) {
@@ -249,33 +338,57 @@ func (b *Blocker) SyncGeoIPKernelRules(enforce bool, direction string, firewallP
 	}
 
 	b.clearLinuxGeoIPRules()
+	safeSet := make(map[int]struct{}, len(b.safePorts))
+	for _, sp := range b.safePorts {
+		safeSet[sp] = struct{}{}
+	}
 	dir := strings.ToLower(strings.TrimSpace(direction))
 	if dir == "in" || dir == "both" || dir == "" {
-		inCmd := fmt.Sprintf("iptables -t mangle -I PREROUTING 1 -p tcp --dport %d -m set ! --match-set antiddos_geo_allow src -j DROP -m comment --comment AntiDDoS_GeoIP_In", firewallPort)
-		if err := exec.Command("bash", "-c", inCmd).Run(); err != nil {
-			fmt.Printf("[KERNEL-GEOIP] Inbound rules: %v\n", err)
-			return false
+		for _, port := range dedupPorts(protectedPorts) {
+			if _, isSSH := safeSet[port]; isSSH {
+				continue
+			}
+			args := []string{
+				"-t", "mangle", "-A", "PREROUTING",
+				"!", "-i", "lo",
+				"-p", "tcp", "--dport", strconv.Itoa(port),
+				"-m", "set", "!", "--match-set", "antiddos_geo_allow", "src",
+				"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_GeoIP_In",
+			}
+			if err := exec.Command("iptables", args...).Run(); err != nil {
+				fmt.Printf("[KERNEL-GEOIP] Inbound rule port %d: %v\n", port, err)
+				return false
+			}
 		}
 	}
 	if dir == "out" || dir == "both" || dir == "" {
-		outCmd := "iptables -I OUTPUT 1 -p tcp -m conntrack --ctstate NEW ! --dport 53 -m set ! --match-set antiddos_geo_allow dst -j REJECT -m comment --comment AntiDDoS_GeoIP_Out"
-		if err := exec.Command("bash", "-c", outCmd).Run(); err != nil {
+		args := []string{
+			"-I", "OUTPUT", "1",
+			"!", "-o", "lo",
+			"-p", "tcp", "-m", "conntrack", "--ctstate", "NEW",
+			"!", "--dport", "53",
+			"-m", "set", "!", "--match-set", "antiddos_geo_allow", "dst",
+			"-j", "REJECT", "-m", "comment", "--comment", "AntiDDoS_GeoIP_Out",
+		}
+		if err := exec.Command("iptables", args...).Run(); err != nil {
 			fmt.Printf("[KERNEL-GEOIP] Outbound rules: %v\n", err)
 			return false
 		}
 	}
-	fmt.Printf("[KERNEL-GEOIP] Active OS-level GeoIP enforcement [Direction: %s, Subnets: %d]\n", strings.ToUpper(dir), len(allowedCIDRs))
+	fmt.Printf("[KERNEL-GEOIP] Active OS-level GeoIP enforcement [Direction: %s, Subnets: %d, Ports: %d]\n",
+		strings.ToUpper(dir), len(allowedCIDRs), len(protectedPorts))
 	return true
 }
 
 func (b *Blocker) clearLinuxGeoIPRules() {
-	_ = exec.Command("bash", "-c", "iptables -t mangle -S PREROUTING | grep 'AntiDDoS_GeoIP_In' | sed 's/-A/-D/' | while read line; do iptables -t mangle $line; done").Run()
-	_ = exec.Command("bash", "-c", "iptables -S OUTPUT | grep 'AntiDDoS_GeoIP_Out' | sed 's/-A/-D/' | while read line; do iptables $line; done").Run()
+	deleteIptablesRulesByComment("iptables", "mangle", "PREROUTING", "AntiDDoS_GeoIP_In")
+	deleteIptablesRulesByComment("iptables", "filter", "OUTPUT", "AntiDDoS_GeoIP_Out")
 }
 
 // SyncTCPAmpKernelRules configures Linux iptables raw/mangle rules to drop TCP amplification
 // (unsolicited SYN-ACK reflections such as tcpamp), bogus TCP flag floods, INVALID TCP state packets,
 // and excessive SYN bursts before they exhaust conntrack or userspace sockets.
+// Active SSH ports and loopback are ALWAYS spared to prevent VPS lockout.
 func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synLimitPerSec int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -293,17 +406,20 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 		tools = append(tools, "ip6tables")
 	}
 
-	// Deduplicate valid ports
-	seen := make(map[int]struct{}, len(protectedPorts))
-	ports := make([]int, 0, len(protectedPorts))
-	for _, p := range protectedPorts {
-		if p > 0 && p <= 65535 {
-			if _, ok := seen[p]; !ok {
-				seen[p] = struct{}{}
-				ports = append(ports, p)
-			}
-		}
+	safeSet := make(map[int]struct{}, len(b.safePorts))
+	for _, sp := range b.safePorts {
+		safeSet[sp] = struct{}{}
 	}
+	ports := make([]int, 0, len(protectedPorts))
+	for _, p := range dedupPorts(protectedPorts) {
+		if _, isSSH := safeSet[p]; isSSH {
+			continue // Never apply SYN/SYN-ACK raw drops to SSH management port
+		}
+		ports = append(ports, p)
+	}
+
+	// Best-effort: reserve custom ports that fall in Linux ephemeral range so outbound connections never collide.
+	reserveEphemeralOverlapPorts(ports)
 
 	bogusFlags := [][2]string{
 		{"ALL", "NONE"},                // NULL scan / flood
@@ -316,10 +432,11 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 
 	ok := true
 	for _, tool := range tools {
-		// 1. raw PREROUTING: drop bogus TCP flags before conntrack
+		// 1. raw PREROUTING: drop bogus TCP flags before conntrack (skip loopback)
 		for _, pair := range bogusFlags {
 			args := []string{
 				"-t", "raw", "-I", "PREROUTING", "1",
+				"!", "-i", "lo",
 				"-p", "tcp", "--tcp-flags", pair[0], pair[1],
 				"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
 			}
@@ -330,9 +447,10 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 
 		// 2. raw PREROUTING: drop 100% of inbound SYN+ACK to protected listening ports before conntrack
 		for _, port := range ports {
-			portStr := fmt.Sprintf("%d", port)
+			portStr := strconv.Itoa(port)
 			args := []string{
 				"-t", "raw", "-I", "PREROUTING", "1",
+				"!", "-i", "lo",
 				"-p", "tcp", "--dport", portStr,
 				"--tcp-flags", "SYN,ACK", "SYN,ACK",
 				"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
@@ -342,10 +460,11 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 			}
 		}
 
-		// 3. mangle PREROUTING: drop INVALID TCP packets (unsolicited SYN-ACK/ACK/RST to any port)
-		// without letting the kernel send RST amplification back.
+		// 3. mangle PREROUTING: drop INVALID TCP packets (unsolicited SYN-ACK/ACK/RST to any non-SSH port)
+		// Placed AFTER SSH/loopback ACCEPT rules via -A so SSH can never be affected.
 		invArgs := []string{
-			"-t", "mangle", "-I", "PREROUTING", "1",
+			"-t", "mangle", "-A", "PREROUTING",
+			"!", "-i", "lo",
 			"-p", "tcp", "-m", "conntrack", "--ctstate", "INVALID",
 			"-j", "DROP", "-m", "comment", "--comment", "AntiDDoS_TCPAmp",
 		}
@@ -358,9 +477,10 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 				burst = 100
 			}
 			for _, port := range ports {
-				portStr := fmt.Sprintf("%d", port)
+				portStr := strconv.Itoa(port)
 				synArgs := []string{
-					"-t", "mangle", "-I", "PREROUTING", "1",
+					"-t", "mangle", "-A", "PREROUTING",
+					"!", "-i", "lo",
 					"-p", "tcp", "--dport", portStr, "--syn",
 					"-m", "hashlimit",
 					"--hashlimit-above", fmt.Sprintf("%d/sec", synLimitPerSec),
@@ -375,8 +495,8 @@ func (b *Blocker) SyncTCPAmpKernelRules(enabled bool, protectedPorts []int, synL
 	}
 
 	if ok {
-		fmt.Printf("[KERNEL-TCPAMP] Anti-TCPAmp / SYN-ACK Reflection shield active on %d protected port(s) (SYN cap: %d/s)\n",
-			len(ports), synLimitPerSec)
+		fmt.Printf("[KERNEL-TCPAMP] Anti-TCPAmp / SYN-ACK Reflection shield active on %d protected port(s) (SYN cap: %d/s, SSH safe ports: %v)\n",
+			len(ports), synLimitPerSec, b.safePorts)
 	}
 	return ok
 }
@@ -386,12 +506,39 @@ func (b *Blocker) clearLinuxTCPAmpRules() {
 		if _, err := exec.LookPath(tool); err != nil {
 			continue
 		}
-		for _, table := range []string{"raw", "mangle"} {
-			cmd := fmt.Sprintf("%s -t %s -S PREROUTING | grep 'AntiDDoS_TCPAmp' | sed 's/-A/-D/' | while read line; do %s -t %s $line; done",
-				tool, table, tool, table)
-			_ = exec.Command("bash", "-c", cmd).Run()
+		deleteIptablesRulesByComment(tool, "raw", "PREROUTING", "AntiDDoS_TCPAmp")
+		deleteIptablesRulesByComment(tool, "mangle", "PREROUTING", "AntiDDoS_TCPAmp")
+	}
+}
+
+func (b *Blocker) clearLinuxSafeRules() {
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			continue
+		}
+		deleteIptablesRulesByComment(tool, "mangle", "PREROUTING", "AntiDDoS_SafeSSH")
+	}
+}
+
+// reserveEphemeralOverlapPorts writes any protected listening port in 32768..60999 into ip_local_reserved_ports
+// so Linux outbound connections never collide with a custom firewall port in the ephemeral range.
+func reserveEphemeralOverlapPorts(ports []int) {
+	const procPath = "/proc/sys/net/ipv4/ip_local_reserved_ports"
+	var toReserve []string
+	for _, p := range ports {
+		if p >= 32768 && p <= 60999 {
+			toReserve = append(toReserve, strconv.Itoa(p))
 		}
 	}
+	if len(toReserve) == 0 {
+		return
+	}
+	existing, _ := os.ReadFile(procPath)
+	cur := strings.TrimSpace(string(existing))
+	if cur != "" {
+		toReserve = append([]string{cur}, toReserve...)
+	}
+	_ = os.WriteFile(procPath, []byte(strings.Join(toReserve, ",")), 0644)
 }
 
 func (b *Blocker) checkPrivileges() bool {
@@ -408,6 +555,9 @@ func (b *Blocker) checkPrivileges() bool {
 }
 
 func (b *Blocker) initLinuxFirewall() {
+	// Ensure SSH management ports & loopback ALWAYS bypass mangle PREROUTING drops (prevents VPS lockout).
+	b.installLinuxSafeRules()
+
 	if _, err := exec.LookPath("ipset"); err == nil {
 		b.useIPSet = initIPSet("iptables", "inet", "antiddos_blacklist", "hash:ip", "65536")
 		b.useNetSet = initIPSet("iptables", "inet", "antiddos_subnets", "hash:net", "4096")
@@ -416,15 +566,41 @@ func (b *Blocker) initLinuxFirewall() {
 	}
 }
 
+func (b *Blocker) installLinuxSafeRules() {
+	for _, tool := range []string{"iptables", "ip6tables"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			continue
+		}
+		deleteIptablesRulesByComment(tool, "mangle", "PREROUTING", "AntiDDoS_SafeSSH")
+		// Rule 1: always accept loopback traffic
+		_ = exec.Command(tool, "-t", "mangle", "-I", "PREROUTING", "1",
+			"-i", "lo", "-j", "ACCEPT",
+			"-m", "comment", "--comment", "AntiDDoS_SafeSSH").Run()
+		// Rule 2+: always accept SSH management ports before any AntiDDoS drop rule
+		for _, port := range b.safePorts {
+			if port <= 0 || port > 65535 {
+				continue
+			}
+			_ = exec.Command(tool, "-t", "mangle", "-I", "PREROUTING", "1",
+				"-p", "tcp", "--dport", strconv.Itoa(port), "-j", "ACCEPT",
+				"-m", "comment", "--comment", "AntiDDoS_SafeSSH").Run()
+		}
+	}
+}
+
 func initIPSet(iptables, family, name, kind, size string) bool {
+	if _, err := exec.LookPath(iptables); err != nil {
+		return false
+	}
 	if output, err := exec.Command("ipset", "create", name, kind, "family", family,
 		"hashsize", size, "maxelem", "1000000", "-exist").CombinedOutput(); err != nil {
 		fmt.Printf("[KERNEL] Cannot create %s: %v %s\n", name, err, output)
 		return false
 	}
+	// Append after AntiDDoS_SafeSSH ACCEPT rules so SSH & loopback are always evaluated first.
 	rule := []string{"-t", "mangle", "-C", "PREROUTING", "-m", "set", "--match-set", name, "src", "-j", "DROP"}
 	if exec.Command(iptables, rule...).Run() != nil {
-		rule[2] = "-I"
+		rule[2] = "-A"
 		if output, err := exec.Command(iptables, rule...).CombinedOutput(); err != nil {
 			fmt.Printf("[KERNEL] Cannot hook %s: %v %s\n", name, err, output)
 			return false
@@ -451,9 +627,74 @@ func (b *Blocker) linuxBanCommand(target string, add bool) *exec.Cmd {
 	}
 	action := "-D"
 	if add {
-		action = "-I"
+		action = "-A" // Append after AntiDDoS_SafeSSH ACCEPT rules
 	}
 	return exec.Command(iptables, "-t", "mangle", action, "PREROUTING", "-s", target, "-j", "DROP", "-m", "comment", "--comment", "AntiDDoS")
+}
+
+// deleteIptablesRulesByComment safely removes only rules carrying the exact comment marker using pure Go.
+func deleteIptablesRulesByComment(tool, table, chain, comment string) {
+	if _, err := exec.LookPath(tool); err != nil {
+		return
+	}
+	out, err := exec.Command(tool, "-t", table, "-S", chain).Output()
+	if err != nil {
+		return
+	}
+	sc := bufio.NewScanner(strings.NewReader(string(out)))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "-A ") || !strings.Contains(line, comment) {
+			continue
+		}
+		tokens := splitRuleTokens(line)
+		if len(tokens) < 2 {
+			continue
+		}
+		tokens[0] = "-D"
+		args := append([]string{"-t", table}, tokens...)
+		_ = exec.Command(tool, args...).Run()
+	}
+}
+
+func splitRuleTokens(line string) []string {
+	var tokens []string
+	var cur strings.Builder
+	inQuotes := false
+	for i := 0; i < len(line); i++ {
+		ch := line[i]
+		if ch == '"' {
+			inQuotes = !inQuotes
+			continue
+		}
+		if ch == ' ' && !inQuotes {
+			if cur.Len() > 0 {
+				tokens = append(tokens, cur.String())
+				cur.Reset()
+			}
+			continue
+		}
+		cur.WriteByte(ch)
+	}
+	if cur.Len() > 0 {
+		tokens = append(tokens, cur.String())
+	}
+	return tokens
+}
+
+func dedupPorts(ports []int) []int {
+	seen := make(map[int]struct{}, len(ports))
+	out := make([]int, 0, len(ports))
+	for _, p := range ports {
+		if p > 0 && p <= 65535 {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				out = append(out, p)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
 }
 
 func (b *Blocker) cleanupLoop() {

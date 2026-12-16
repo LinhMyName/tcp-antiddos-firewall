@@ -516,6 +516,7 @@
         $('#routeOriginIPInput').value = r.origin_ip;
         $('#routeOriginPortInput').value = r.origin_port;
         $('#routeDomainInput').value = r.domain;
+        if ($('#routeListenHostInput')) $('#routeListenHostInput').value = r.listen_host || '';
         $('#routeListenPortInput').value = r.listen_port;
         $('#routeProtocolInput').value = r.protocol || 'TCP+SYN';
         $('#routeProxyProtoInput').value = r.proxy_protocol || 'inherit';
@@ -546,7 +547,7 @@
   // Provisioning Form & Tunnel Preview
   function initRouteProvisioningForm() {
     const updatePreview = () => updateTunnelPreview();
-    ['routeDomainInput', 'routeListenPortInput', 'routeOriginIPInput', 'routeOriginPortInput'].forEach((id) => {
+    ['routeDomainInput', 'routeListenHostInput', 'routeListenPortInput', 'routeOriginIPInput', 'routeOriginPortInput'].forEach((id) => {
       $(`#${id}`)?.addEventListener('input', updatePreview);
     });
 
@@ -561,6 +562,7 @@
         origin_ip: $('#routeOriginIPInput')?.value || '',
         origin_port: Number($('#routeOriginPortInput')?.value || 0),
         domain: $('#routeDomainInput')?.value || '',
+        listen_host: ($('#routeListenHostInput')?.value || '').trim(),
         listen_port: Number($('#routeListenPortInput')?.value || 0),
         protocol: $('#routeProtocolInput')?.value || 'TCP+SYN',
         proxy_protocol: $('#routeProxyProtoInput')?.value || 'inherit',
