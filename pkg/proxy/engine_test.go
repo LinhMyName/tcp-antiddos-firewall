@@ -539,3 +539,85 @@ func TestCustomBindIPAndCustomPorts(t *testing.T) {
 		t.Fatalf("expected primary route #1 custom port 443 update: route=%+v cfgPort=%d err=%v", updatedPrimary, cfgMgr.Get().FirewallPort, err)
 	}
 }
+
+func TestCIDROverlapsProtected(t *testing.T) {
+	wl := []string{"127.0.0.1", "113.160.10.5", "10.0.0.0/8"}
+	if !cidrOverlapsProtected("113.160.10.0/24", wl) {
+		t.Fatal("expected /24 containing whitelisted IP 113.160.10.5 to be detected as overlapping")
+	}
+	if !cidrOverlapsProtected("10.20.30.0/24", wl) {
+		t.Fatal("expected /24 inside whitelisted 10.0.0.0/8 to be detected as overlapping")
+	}
+	if cidrOverlapsProtected("198.51.100.0/24", wl) {
+		t.Fatal("expected unrelated attacker /24 not to overlap whitelist")
+	}
+}
+
+func TestRawTCPServerSpeaksFirstWithProxyV2(t *testing.T) {
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	backendPort := backendLn.Addr().(*net.TCPAddr).Port
+
+	go func() {
+		for {
+			conn, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				hdr := make([]byte, 28)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				if !bytes.Equal(hdr[:12], v2Signature) || hdr[13] != 0x11 {
+					return
+				}
+				// Server speaks first (welcome banner) immediately after parsing PROXY v2 header!
+				_, _ = c.Write([]byte("WELCOME_FROM_SERVER\n"))
+			}(conn)
+		}
+	}()
+
+	tmpDir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmpDir, "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	primaryPort := freeLn.Addr().(*net.TCPAddr).Port
+	freeLn.Close()
+	freeLn2, _ := net.Listen("tcp", "127.0.0.1:0")
+	rawPort := freeLn2.Addr().(*net.TCPAddr).Port
+	freeLn2.Close()
+
+	cfgMgr.Update(func(c *config.Config) {
+		c.KernelBlockEnabled = false
+		c.WebEnabled = false
+		c.FirewallHost = "127.0.0.1"
+		c.FirewallPort = primaryPort
+		c.WhitelistFile = filepath.Join(tmpDir, "whitelist.txt")
+		c.BlacklistFile = filepath.Join(tmpDir, "blacklist.txt")
+	})
+	e := NewEngine(cfgMgr)
+	if _, err := e.AddRouteWithBind("RawBanner", "", "127.0.0.1", rawPort, "127.0.0.1", backendPort, "RAW-TCP", "v2", "l4_fast"); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = e.Start() }()
+	defer e.Stop()
+	time.Sleep(100 * time.Millisecond)
+
+	c, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", rawPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	line, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil || line != "WELCOME_FROM_SERVER\n" {
+		t.Fatalf("expected server-speaks-first banner, got %q err=%v", line, err)
+	}
+}

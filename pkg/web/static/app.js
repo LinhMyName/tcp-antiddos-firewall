@@ -597,7 +597,8 @@
   }
 
   function updateTunnelPreview() {
-    const dom = $('#routeDomainInput')?.value?.trim() || state.config.web_public_domain || 'fw.edge-node.vn';
+    const lhost = $('#routeListenHostInput')?.value?.trim();
+    const dom = $('#routeDomainInput')?.value?.trim() || (lhost && lhost !== '0.0.0.0' && lhost !== '::' ? lhost : '') || state.config.web_public_domain || 'fw.edge-node.vn';
     const lport = $('#routeListenPortInput')?.value?.trim() || 'AUTO(20001+)';
     const oip = $('#routeOriginIPInput')?.value?.trim() || '127.0.0.1';
     const oport = $('#routeOriginPortInput')?.value?.trim() || '14445';

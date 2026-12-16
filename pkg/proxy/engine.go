@@ -98,6 +98,10 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 	)
 
 	det := detector.New(func(cidr, reason string) {
+		if cidrOverlapsProtected(cidr, accessControl.WhitelistEntries()) {
+			fmt.Printf("[DISTRIBUTED] Skipped subnet ban %s: overlaps whitelisted/origin IP\n", cidr)
+			return
+		}
 		_ = accessControl.AddBlacklist(cidr, reason)
 		_ = kernelBlocker.BlockIP(cidr, reason)
 		fmt.Printf("[DISTRIBUTED] Subnet blocked: %s (%s)\n", cidr, reason)
@@ -525,74 +529,84 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		defer atomic.AddInt64(&route.activeConns, -1)
 	}
 
-	if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-		if !e.halfopen.Acquire(ipStr, cfg) {
-			recordDrop("HIGH", "HALFOPEN_FLOOD", "Max half-open connections reached")
-			e.behavior.AddPenalty(ipStr, 50, "Half-open flood", cfg)
-			return
-		}
-	}
-
-	// Wait for first data packet within halfopen_timeout_sec
-	if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-		_ = clientConn.SetReadDeadline(time.Now().Add(cfg.HalfOpenTimeoutSec))
-	} else {
-		_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-	}
-
-	initialBufPtr := initialReadBuffers.Get().(*[2048]byte)
-	initBufReturned := false
+	// Server-speaks-first pass-through mode: when a route is explicitly configured as RAW-TCP + l4_fast,
+	// do not block waiting for the client to transmit first (supports SSH/SMTP/MySQL/welcome-banner games).
+	rawPassThrough := routeConfig.Protocol == "RAW-TCP" && routeConfig.InspectionMode == "l4_fast"
+	var initialBufPtr *[2048]byte
+	var initialBuf []byte
+	var n int
+	initBufReturned := true
 	releaseInitBuf := func() {
-		if !initBufReturned {
+		if !initBufReturned && initialBufPtr != nil {
 			initBufReturned = true
 			initialReadBuffers.Put(initialBufPtr)
 		}
 	}
 	defer releaseInitBuf()
 
-	initialBuf := initialBufPtr[:]
-	n, readErr := clientConn.Read(initialBuf)
-
-	if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-		e.halfopen.Release(ipStr)
-	}
-
-	if readErr != nil {
-		if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
-			if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-				recordDrop("MEDIUM", "HALFOPEN_TIMEOUT", "Client failed to send initial payload in time")
-				e.behavior.AddPenalty(ipStr, 30, "Idle half-open connection", cfg)
+	if !rawPassThrough {
+		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
+			if !e.halfopen.Acquire(ipStr, cfg) {
+				recordDrop("HIGH", "HALFOPEN_FLOOD", "Max half-open connections reached")
+				e.behavior.AddPenalty(ipStr, 50, "Half-open flood", cfg)
+				return
 			}
 		}
-		return
-	}
 
-	e.stats.AddTrafficIn(int64(n), 1)
-	if route != nil {
-		atomic.AddInt64(&route.bytesIn, int64(n))
-	}
+		// Wait for first data packet within halfopen_timeout_sec
+		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
+			_ = clientConn.SetReadDeadline(time.Now().Add(cfg.HalfOpenTimeoutSec))
+		} else {
+			_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		}
 
-	inspectL7 := cfg.LayerSignatureEnabled
-	if routeConfig.InspectionMode == "l4_fast" {
-		inspectL7 = false
-	}
-	if !isWhitelisted && inspectL7 {
-		result := e.signatures.InspectFirstPacket(initialBuf[:n])
-		if result.Matched {
-			recordDrop(string(result.Threat), result.Signature, result.Description)
-			e.behavior.AddPenalty(ipStr, result.Penalty, result.Description, cfg)
-			if cfg.LayerSubnetEnabled {
-				e.detector.RecordIPBlocked(ipStr, cfg)
-			}
+		initialBufPtr = initialReadBuffers.Get().(*[2048]byte)
+		initBufReturned = false
+		initialBuf = initialBufPtr[:]
+		var readErr error
+		n, readErr = clientConn.Read(initialBuf)
 
-			// Real-time auto-add to blacklist & kernel block
-			if result.Threat == signatures.ThreatCritical || result.Threat == signatures.ThreatHigh {
-				_ = e.acl.AddBlacklist(ipStr, fmt.Sprintf("%s (%s)", result.Signature, result.Description))
-				if cfg.KernelBlockEnabled {
-					_ = e.kernel.BlockIP(ipStr, result.Signature)
+		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
+			e.halfopen.Release(ipStr)
+		}
+
+		if readErr != nil {
+			if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
+				if !isWhitelisted && cfg.LayerHalfOpenEnabled {
+					recordDrop("MEDIUM", "HALFOPEN_TIMEOUT", "Client failed to send initial payload in time")
+					e.behavior.AddPenalty(ipStr, 30, "Idle half-open connection", cfg)
 				}
 			}
 			return
+		}
+
+		e.stats.AddTrafficIn(int64(n), 1)
+		if route != nil {
+			atomic.AddInt64(&route.bytesIn, int64(n))
+		}
+
+		inspectL7 := cfg.LayerSignatureEnabled
+		if routeConfig.InspectionMode == "l4_fast" {
+			inspectL7 = false
+		}
+		if !isWhitelisted && inspectL7 {
+			result := e.signatures.InspectFirstPacket(initialBuf[:n])
+			if result.Matched {
+				recordDrop(string(result.Threat), result.Signature, result.Description)
+				e.behavior.AddPenalty(ipStr, result.Penalty, result.Description, cfg)
+				if cfg.LayerSubnetEnabled {
+					e.detector.RecordIPBlocked(ipStr, cfg)
+				}
+
+				// Real-time auto-add to blacklist & kernel block
+				if result.Threat == signatures.ThreatCritical || result.Threat == signatures.ThreatHigh {
+					_ = e.acl.AddBlacklist(ipStr, fmt.Sprintf("%s (%s)", result.Signature, result.Description))
+					if cfg.KernelBlockEnabled {
+						_ = e.kernel.BlockIP(ipStr, result.Signature)
+					}
+				}
+				return
+			}
 		}
 	}
 
@@ -672,10 +686,12 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	}
 
 	var writeInitErr error
-	if len(proxyHeader) > 0 {
+	if len(proxyHeader) > 0 && n > 0 {
 		bufs := net.Buffers{proxyHeader, initialBuf[:n]}
 		_, writeInitErr = bufs.WriteTo(backendConn)
-	} else {
+	} else if len(proxyHeader) > 0 {
+		_, writeInitErr = backendConn.Write(proxyHeader)
+	} else if n > 0 {
 		_, writeInitErr = backendConn.Write(initialBuf[:n])
 	}
 	releaseInitBuf()
@@ -685,10 +701,11 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	// Passed all admission & L7 checks — close cleanly on session end instead of RST abort.
 	rejected = false
 
+	useZeroCopy := routeConfig.InspectionMode == "l4_fast"
 	var ingressBytes int64
 	var ingress sync.WaitGroup
 	ingress.Go(func() {
-		if isWhitelisted || routeConfig.InspectionMode == "l4_fast" {
+		if useZeroCopy {
 			ingressBytes = relayFast(backendConn, clientConn, func(n int64) {
 				e.stats.AddTrafficIn(n, 1)
 				if route != nil {
@@ -702,20 +719,31 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 			if route != nil {
 				atomic.AddInt64(&route.bytesIn, int64(n))
 			}
-			if e.limiter.CheckPacketRate(ipStr, n, false, cfg) {
+			if isWhitelisted || e.limiter.CheckPacketRate(ipStr, n, false, cfg) {
 				return true
 			}
 			recordDrop("MEDIUM", "PACKET_FLOOD", "Packet/bandwidth rate exceeded")
 			return false
 		})
 	})
-	// Egress (Backend -> Client) uses zero-copy Linux splice(2) via io.CopyN on TCPConn!
-	relayFast(clientConn, backendConn, func(n int64) {
-		e.stats.AddTrafficOut(n, 1)
-		if route != nil {
-			atomic.AddInt64(&route.bytesOut, n)
-		}
-	})
+	if useZeroCopy {
+		// l4_fast uses Linux kernel zero-copy splice(2) in both directions for peak Gbps throughput.
+		relayFast(clientConn, backendConn, func(n int64) {
+			e.stats.AddTrafficOut(n, 1)
+			if route != nil {
+				atomic.AddInt64(&route.bytesOut, n)
+			}
+		})
+	} else {
+		// Standard/strict_game keeps per-read telemetry live every second for low-bandwidth game traffic.
+		relay(clientConn, backendConn, func(n int) bool {
+			e.stats.AddTrafficOut(int64(n), 1)
+			if route != nil {
+				atomic.AddInt64(&route.bytesOut, int64(n))
+			}
+			return true
+		})
+	}
 	ingress.Wait()
 
 	if !isWhitelisted && cfg.LayerSlowlorisEnabled {
@@ -781,10 +809,32 @@ func relay(dst, src net.Conn, accept func(int) bool) int64 {
 			break
 		}
 	}
-	// A failed direction must also unblock its peer and release the session.
+	// If failed direction, also unblock peer and release session.
 	_ = src.Close()
 	_ = dst.Close()
 	return total
+}
+
+// cidrOverlapsProtected returns true if the candidate ban CIDR contains any protected/whitelisted IP or subnet.
+func cidrOverlapsProtected(cidr string, entries []string) bool {
+	_, banNet, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if ip := net.ParseIP(entry); ip != nil {
+			if banNet.Contains(ip) {
+				return true
+			}
+			continue
+		}
+		if wlIP, wlNet, err := net.ParseCIDR(entry); err == nil {
+			if banNet.Contains(wlIP) || wlNet.Contains(banNet.IP) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (e *Engine) telemetryLoop() {

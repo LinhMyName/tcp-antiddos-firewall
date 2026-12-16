@@ -86,7 +86,7 @@ func TestValidateSafeBanTarget(t *testing.T) {
 		"203.0.0.0/15",
 		"2001:db8::/32",
 	} {
-		if _, err := validateSafeBanTarget(bad); err == nil {
+		if _, err := ValidateSafeBanTarget(bad); err == nil {
 			t.Errorf("expected dangerous ban target %q to be rejected", bad)
 		}
 	}
@@ -98,7 +98,7 @@ func TestValidateSafeBanTarget(t *testing.T) {
 		"2001:db8::1",
 		"2001:db8:abcd::/48",
 	} {
-		if _, err := validateSafeBanTarget(okTarget); err != nil {
+		if _, err := ValidateSafeBanTarget(okTarget); err != nil {
 			t.Errorf("expected valid ban target %q to be accepted, got %v", okTarget, err)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net"
 	"net/http"
 	"runtime"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"firewall/pkg/config"
+	"firewall/pkg/kernel"
 	"firewall/pkg/proxy"
 )
 
@@ -330,9 +332,21 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if v, ok := req["firewall_host"].(string); ok {
+		h := strings.TrimSpace(v)
+		if h != "" && h != "*" && net.ParseIP(h) == nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": fmt.Sprintf("invalid firewall_host IP %q", v)})
+			return
+		}
+	}
+
 	err := s.engine.ApplyConfigMutation(func(c *config.Config) {
 		if v, ok := req["firewall_host"].(string); ok && strings.TrimSpace(v) != "" {
-			c.FirewallHost = strings.TrimSpace(v)
+			h := strings.TrimSpace(v)
+			if h == "*" {
+				h = "0.0.0.0"
+			}
+			c.FirewallHost = h
 		}
 		if v, ok := toInt(req["firewall_port"]); ok && v >= 1 && v <= 65535 {
 			c.FirewallPort = v
@@ -471,13 +485,17 @@ func (s *Server) handleACL(w http.ResponseWriter, r *http.Request) {
 				err = s.engine.ACL().RemoveBlacklist(target)
 				_ = s.engine.Kernel().UnblockIP(target)
 			} else {
-				reason := strings.TrimSpace(req.Reason)
-				if reason == "" {
-					reason = "Manual block via Cyber Control Plane"
-				}
-				err = s.engine.ACL().AddBlacklist(target, reason)
-				if s.engine.ConfigManager().Get().KernelBlockEnabled {
-					_ = s.engine.Kernel().BlockIP(target, reason)
+				var safeTarget string
+				safeTarget, err = kernel.ValidateSafeBanTarget(target)
+				if err == nil {
+					reason := strings.TrimSpace(req.Reason)
+					if reason == "" {
+						reason = "Manual block via Cyber Control Plane"
+					}
+					err = s.engine.ACL().AddBlacklist(safeTarget, reason)
+					if err == nil && s.engine.ConfigManager().Get().KernelBlockEnabled {
+						_ = s.engine.Kernel().BlockIP(safeTarget, reason)
+					}
 				}
 			}
 		} else {

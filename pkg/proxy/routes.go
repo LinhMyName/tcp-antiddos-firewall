@@ -276,7 +276,7 @@ func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
 	bindHost := effectiveBindHost(r.ListenHost, cfg.FirewallHost)
 	addr := net.JoinHostPort(bindHost, strconv.Itoa(r.ListenPort))
 	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
-	if !cfg.LayerHalfOpenEnabled || deferSec < 0 {
+	if !cfg.LayerHalfOpenEnabled || deferSec < 0 || (r.Protocol == "RAW-TCP" && r.InspectionMode == "l4_fast") {
 		deferSec = 0
 	}
 	ln, err := listenTCP(addr, deferSec)

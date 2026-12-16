@@ -149,21 +149,21 @@ func (b *Blocker) ActiveRuleCount() int {
 	return len(b.blockedRules)
 }
 
-// validateSafeBanTarget refuses self-bricking bans (loopback, unspecified, link-local, or overly broad CIDRs).
-func validateSafeBanTarget(target string) (string, error) {
+// ValidateSafeBanTarget refuses self-bricking bans (loopback, unspecified, link-local, or overly broad CIDRs).
+func ValidateSafeBanTarget(target string) (string, error) {
 	prefix, err := parseBanTarget(target)
 	if err != nil {
 		return "", err
 	}
 	addr := prefix.Addr()
 	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
-		return "", fmt.Errorf("refusing to kernel-ban protected local/unspecified address %s", prefix)
+		return "", fmt.Errorf("refusing to ban protected local/unspecified address %s", prefix)
 	}
 	if addr.Is4() && prefix.Bits() < 16 {
-		return "", fmt.Errorf("refusing to kernel-ban overly broad IPv4 subnet %s (minimum /16)", prefix)
+		return "", fmt.Errorf("refusing to ban overly broad IPv4 subnet %s (minimum /16)", prefix)
 	}
 	if addr.Is6() && prefix.Bits() < 48 {
-		return "", fmt.Errorf("refusing to kernel-ban overly broad IPv6 subnet %s (minimum /48)", prefix)
+		return "", fmt.Errorf("refusing to ban overly broad IPv6 subnet %s (minimum /48)", prefix)
 	}
 	if prefix.Bits() == addr.BitLen() {
 		return addr.String(), nil
@@ -180,7 +180,7 @@ func (b *Blocker) BlockIP(target string, _ string) error {
 		return nil
 	}
 
-	target, err := validateSafeBanTarget(target)
+	target, err := ValidateSafeBanTarget(target)
 	if err != nil {
 		return err
 	}
