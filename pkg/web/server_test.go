@@ -98,3 +98,87 @@ func TestWebControlPlaneEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 on POST /api/lookup, got %d: %s", recLookup.Code, recLookup.Body.String())
 	}
 }
+
+func TestWebControlPlaneAuthAndUDPConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmpDir, "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.Update(func(c *config.Config) {
+		c.KernelBlockEnabled = false
+		c.WebAdminPass = "super-secret-v4"
+		c.WhitelistFile = filepath.Join(tmpDir, "whitelist.txt")
+		c.BlacklistFile = filepath.Join(tmpDir, "blacklist.txt")
+		c.GeoIPDataDir = filepath.Join(tmpDir, "geoip")
+	})
+
+	engine := proxy.NewEngine(cfgMgr)
+	defer engine.Stop()
+
+	srv := NewServer(engine)
+	handler, err := srv.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unauthenticated access to /api/overview MUST fail with 401
+	reqUnauth := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	recUnauth := httptest.NewRecorder()
+	handler.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /api/overview, got %d", recUnauth.Code)
+	}
+
+	// 2. Wrong password on /api/auth/login MUST return 401
+	badLogin := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader([]byte(`{"password":"wrong"}`)))
+	recBad := httptest.NewRecorder()
+	handler.ServeHTTP(recBad, badLogin)
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for bad login, got %d", recBad.Code)
+	}
+
+	// 3. Valid X-Admin-Key allows updating UDP Shield settings
+	udpCfg := map[string]interface{}{
+		"layer_udp_shield_enabled": true,
+		"udp_drop_fragments":       true,
+		"udp_block_amplifiers":     true,
+		"udp_default_policy":       "drop",
+		"udp_per_ip_pps":           150,
+		"udp_port_limits":          "27015:5000,19132:3000",
+		"icmp_global_pps":          25,
+	}
+	raw, _ := json.Marshal(udpCfg)
+	reqCfg := httptest.NewRequest(http.MethodPost, "/api/config", bytes.NewReader(raw))
+	reqCfg.Header.Set("X-Admin-Key", "super-secret-v4")
+	recCfg := httptest.NewRecorder()
+	handler.ServeHTTP(recCfg, reqCfg)
+	if recCfg.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid X-Admin-Key, got %d: %s", recCfg.Code, recCfg.Body.String())
+	}
+
+	got := cfgMgr.Get()
+	if !got.LayerUDPShieldEnabled || got.UDPDefaultPolicy != "drop" || got.UDPPerIPPPS != 150 ||
+		got.UDPPortLimits != "27015:5000,19132:3000" || got.ICMPGlobalPPS != 25 {
+		t.Fatalf("UDP shield config did not persist: %+v", got)
+	}
+
+	// 4. Valid login sets HttpOnly cookie which unlocks /api/overview
+	goodLogin := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader([]byte(`{"password":"super-secret-v4"}`)))
+	recGood := httptest.NewRecorder()
+	handler.ServeHTTP(recGood, goodLogin)
+	if recGood.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid login, got %d", recGood.Code)
+	}
+	cookies := recGood.Result().Cookies()
+	if len(cookies) == 0 {
+		t.Fatalf("expected session cookie on login")
+	}
+	reqCookie := httptest.NewRequest(http.MethodGet, "/api/overview", nil)
+	reqCookie.AddCookie(cookies[0])
+	recCookie := httptest.NewRecorder()
+	handler.ServeHTTP(recCookie, reqCookie)
+	if recCookie.Code != http.StatusOK {
+		t.Fatalf("expected 200 with session cookie, got %d", recCookie.Code)
+	}
+}

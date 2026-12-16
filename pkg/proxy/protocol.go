@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"strings"
 )
 
@@ -146,4 +147,49 @@ func buildProxyV2(clientConn net.Conn, backendConn net.Conn) []byte {
 	buf[13] = 0x00 // UNSPEC, UNSPEC
 	binary.BigEndian.PutUint16(buf[14:16], 0)
 	return buf
+}
+
+// BuildProxyV2UDP generates a binary HAProxy PROXY Protocol v2 DGRAM header for UDP datagrams.
+func BuildProxyV2UDP(clientAddr, localAddr netip.AddrPort) []byte {
+	src := clientAddr.Addr().Unmap()
+	dst := localAddr.Addr().Unmap()
+	if src.Is4() {
+		var dst4 [4]byte
+		if dst.Is4() && !dst.IsUnspecified() {
+			dst4 = dst.As4()
+		} else {
+			dst4 = [4]byte{127, 0, 0, 1}
+		}
+		src4 := src.As4()
+		buf := make([]byte, 28)
+		copy(buf[0:12], v2Signature)
+		buf[12] = 0x21 // version 2, PROXY
+		buf[13] = 0x12 // AF_INET (IPv4), DGRAM (UDP)
+		binary.BigEndian.PutUint16(buf[14:16], 12)
+		copy(buf[16:20], src4[:])
+		copy(buf[20:24], dst4[:])
+		binary.BigEndian.PutUint16(buf[24:26], clientAddr.Port())
+		binary.BigEndian.PutUint16(buf[26:28], localAddr.Port())
+		return buf
+	}
+	if src.Is6() {
+		src16 := src.As16()
+		var dst16 [16]byte
+		if dst.Is6() && !dst.IsUnspecified() {
+			dst16 = dst.As16()
+		} else {
+			dst16[15] = 1
+		}
+		buf := make([]byte, 52)
+		copy(buf[0:12], v2Signature)
+		buf[12] = 0x21 // version 2, PROXY
+		buf[13] = 0x22 // AF_INET6 (IPv6), DGRAM (UDP)
+		binary.BigEndian.PutUint16(buf[14:16], 36)
+		copy(buf[16:32], src16[:])
+		copy(buf[32:48], dst16[:])
+		binary.BigEndian.PutUint16(buf[48:50], clientAddr.Port())
+		binary.BigEndian.PutUint16(buf[50:52], localAddr.Port())
+		return buf
+	}
+	return nil
 }

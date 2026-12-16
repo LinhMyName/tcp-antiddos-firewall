@@ -60,17 +60,76 @@ func TestSignatures(t *testing.T) {
 			wantMatch: true,
 			wantSig:   "UNIFORM_BYTE_FLOOD",
 		},
+		{
+			name:      "Binary game payload with byte[13]=0x12 must NOT false-positive as SYN-ACK",
+			payload:   []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x12, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x20, 0x21},
+			wantMatch: false,
+		},
+		{
+			name:      "Binary game payload starting with 0x04/0x05 (non-SOCKS) must NOT false-positive",
+			payload:   []byte{0x04, 0x99, 0xAB, 0xCD, 0xEF, 0x11, 0x22, 0x33, 0x44, 0x55},
+			wantMatch: false,
+		},
+		{
+			name:      "TLS ClientHello must NOT false-positive",
+			payload:   append([]byte{0x16, 0x03, 0x01, 0x00, 0x40, 0x01, 0x00, 0x00, 0x3C, 0x03, 0x03}, bytesOfRange(64)...),
+			wantMatch: false,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			res := engine.InspectFirstPacket(tt.payload)
 			if res.Matched != tt.wantMatch {
-				t.Fatalf("expected matched=%v, got %v", tt.wantMatch, res.Matched)
+				t.Fatalf("expected matched=%v, got %v (sig=%s)", tt.wantMatch, res.Matched, res.Signature)
 			}
 			if tt.wantMatch && res.Signature != tt.wantSig {
 				t.Fatalf("expected signature=%s, got %s", tt.wantSig, res.Signature)
 			}
 		})
+	}
+}
+
+func TestUDPSignatures(t *testing.T) {
+	engine := New()
+
+	// Memcached UDP amplification
+	if res := engine.InspectUDPPayload([]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x73}, "UDP"); !res.Matched || res.Signature != "UDP_MEMCACHED_AMP" {
+		t.Fatalf("expected UDP_MEMCACHED_AMP, got %+v", res)
+	}
+	// Undersized QUIC Initial (<1200B RFC 9000 violation)
+	if res := engine.InspectUDPPayload(append([]byte{0xC3, 0x00, 0x00, 0x00, 0x01}, make([]byte, 200)...), "UDP-QUIC"); !res.Matched || res.Signature != "UDP_QUIC_INVALID_INITIAL" {
+		t.Fatalf("expected UDP_QUIC_INVALID_INITIAL, got %+v", res)
+	}
+	// Valid padded QUIC Initial (>=1200B)
+	validQUIC := append([]byte{0xC3, 0x00, 0x00, 0x00, 0x01}, bytesOfRange(1250)...)
+	if res := engine.InspectUDPPayload(validQUIC, "UDP-QUIC"); res.Matched {
+		t.Fatalf("expected valid QUIC Initial to pass, got %+v", res)
+	}
+	// Invalid RakNet ping without offline magic
+	if res := engine.InspectUDPPayload([]byte{0x01, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}, "UDP-RAKNET"); !res.Matched || res.Signature != "UDP_RAKNET_INVALID" {
+		t.Fatalf("expected UDP_RAKNET_INVALID, got %+v", res)
+	}
+	// Valid RakNet ping with offline magic
+	validRakNet := append([]byte{0x01, 0, 0, 0, 0, 0, 0, 0, 1}, patRakNetMagic...)
+	if res := engine.InspectUDPPayload(validRakNet, "UDP-RAKNET"); res.Matched {
+		t.Fatalf("expected valid RakNet packet to pass, got %+v", res)
+	}
+}
+
+func bytesOfRange(n int) []byte {
+	out := make([]byte, n)
+	for i := range out {
+		out[i] = byte((i*37 + 13) & 0xFF)
+	}
+	return out
+}
+
+func BenchmarkInspectFirstPacket(b *testing.B) {
+	e := New()
+	payload := []byte("GET /api/v1/game/status HTTP/1.1\r\nHost: game.vn\r\nUser-Agent: GameClient/4.0\r\n\r\n")
+	b.ReportAllocs()
+	for b.Loop() {
+		_ = e.InspectFirstPacketWithProfile(payload, "GAME-NRO")
 	}
 }

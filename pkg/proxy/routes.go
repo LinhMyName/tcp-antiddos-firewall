@@ -31,11 +31,11 @@ type Route struct {
 	ID             int    `json:"id"`
 	Name           string `json:"name"`
 	Domain         string `json:"domain"`
-	ListenHost     string `json:"listen_host"` // Custom bind IP (empty = inherit firewall_host, e.g. 0.0.0.0, ::, or specific VPS IP)
-	ListenPort     int    `json:"listen_port"` // Any TCP port 1..65535 (including 1, 2, 80, 443, etc.)
+	ListenHost     string `json:"listen_host"` // Custom bind IP (empty = inherit firewall_host)
+	ListenPort     int    `json:"listen_port"` // Any TCP/UDP port 1..65535
 	OriginIP       string `json:"origin_ip"`
 	OriginPort     int    `json:"origin_port"`
-	Protocol       string `json:"protocol"`        // "TCP", "TCP+SYN", "GAME-NRO", "RAW-TCP"
+	Protocol       string `json:"protocol"`        // TCP: "TCP", "TCP+SYN", "GAME-NRO", "RAW-TCP" | UDP: "UDP", "UDP-GAME", "UDP-RAKNET", "UDP-A2S", "UDP-QUIC"
 	ProxyProtocol  string `json:"proxy_protocol"`  // "inherit", "off", "v1", "v2"
 	InspectionMode string `json:"inspection_mode"` // "standard", "strict_game", "l4_fast"
 	Enabled        bool   `json:"enabled"`
@@ -55,16 +55,18 @@ type Route struct {
 type route struct {
 	Route
 
-	activeConns  int64
-	totalConns   int64
-	blockedConns int64
-	bytesIn      int64
-	bytesOut     int64
-	latencyMs    int64
-	statusMu     sync.RWMutex
-	originStatus string
-	listener     net.Listener
-	stopListener chan struct{}
+	activeConns    int64
+	totalConns     int64
+	blockedConns   int64
+	bytesIn        int64
+	bytesOut       int64
+	latencyMs      int64
+	statusMu       sync.RWMutex
+	originStatus   string
+	listener       net.Listener
+	extraListeners []net.Listener
+	udpServer      *udpRouteServer
+	stopListener   chan struct{}
 }
 
 func effectiveBindHost(listenHost, fallback string) string {
@@ -95,6 +97,13 @@ func bindConflicts(hostA string, portA int, hostB string, portB int) bool {
 		return ipA.Equal(ipB)
 	}
 	return strings.EqualFold(strings.TrimSpace(hostA), strings.TrimSpace(hostB))
+}
+
+func bindConflictsProto(hostA string, portA int, protoA string, hostB string, portB int, protoB string) bool {
+	if isUDPProtocol(protoA) != isUDPProtocol(protoB) {
+		return false
+	}
+	return bindConflicts(hostA, portA, hostB, portB)
 }
 
 func validateBindHost(host string) (string, error) {
@@ -154,7 +163,6 @@ func (e *Engine) initRoutes() {
 		}
 	}
 
-	// Load saved routes if routes.json exists
 	var saved []Route
 	if data, err := os.ReadFile(e.routesFilePath()); err == nil {
 		_ = json.Unmarshal(data, &saved)
@@ -233,19 +241,19 @@ func (e *Engine) saveRoutesLocked() error {
 	return os.WriteFile(e.routesFilePath(), data, 0644)
 }
 
-func (e *Engine) allocateNextPortLocked(preferred int, bindHost string) int {
+func (e *Engine) allocateNextPortLocked(preferred int, bindHost, proto string) int {
 	cfg := e.cfgMgr.Get()
 	if preferred >= 1 && preferred <= 65535 {
 		return preferred
 	}
 	for p := 20001; p <= 65000; p++ {
 		conflict := false
-		if cfg.WebEnabled && bindConflicts(bindHost, p, cfg.WebHost, cfg.WebPort) {
+		if !isUDPProtocol(proto) && cfg.WebEnabled && bindConflicts(bindHost, p, cfg.WebHost, cfg.WebPort) {
 			conflict = true
 		}
 		if !conflict {
 			for _, r := range e.routes {
-				if bindConflicts(bindHost, p, effectiveBindHost(r.ListenHost, cfg.FirewallHost), r.ListenPort) {
+				if bindConflictsProto(bindHost, p, proto, effectiveBindHost(r.ListenHost, cfg.FirewallHost), r.ListenPort, r.Protocol) {
 					conflict = true
 					break
 				}
@@ -258,68 +266,121 @@ func (e *Engine) allocateNextPortLocked(preferred int, bindHost string) int {
 	return 20001
 }
 
-// startRouteListener starts the TCP listener for a route (primary or secondary).
+type routeBinding struct {
+	tcpListeners []net.Listener
+	udpConns     []*net.UDPConn
+}
+
+func (b *routeBinding) closeAll() {
+	for _, ln := range b.tcpListeners {
+		_ = ln.Close()
+	}
+	for _, uc := range b.udpConns {
+		_ = uc.Close()
+	}
+}
+
+func (r *route) isBound() bool {
+	return r.listener != nil || r.udpServer != nil
+}
+
+// startRouteListener starts the TCP or UDP listener(s) for a route.
 func (e *Engine) startRouteListener(r *route) error {
-	if !r.Enabled || r.listener != nil {
+	if !r.Enabled || r.isBound() {
 		return nil
 	}
-	ln, err := e.bindRouteListener(r)
+	binding, err := e.bindRouteEndpoint(r)
 	if err != nil {
 		return err
 	}
-	e.activateRouteListener(r, ln)
+	e.activateRouteBinding(r, binding)
 	return nil
 }
 
-func (e *Engine) bindRouteListener(r *route) (net.Listener, error) {
+func (e *Engine) bindRouteEndpoint(r *route) (*routeBinding, error) {
 	cfg := e.cfgMgr.Get()
 	bindHost := effectiveBindHost(r.ListenHost, cfg.FirewallHost)
 	addr := net.JoinHostPort(bindHost, strconv.Itoa(r.ListenPort))
+
+	if isUDPProtocol(r.Protocol) {
+		conns, err := listenUDPMulti(addr)
+		if err != nil {
+			if r.ListenPort < 1024 {
+				return nil, fmt.Errorf("failed to bind UDP route #%d on privileged port %s (run as root or grant cap_net_bind_service): %w", r.ID, addr, err)
+			}
+			return nil, fmt.Errorf("failed to bind UDP route #%d on %s: %w", r.ID, addr, err)
+		}
+		return &routeBinding{udpConns: conns}, nil
+	}
+
 	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
 	if !cfg.LayerHalfOpenEnabled || deferSec < 0 || (r.Protocol == "RAW-TCP" && r.InspectionMode == "l4_fast") {
 		deferSec = 0
 	}
-	ln, err := listenTCP(addr, deferSec)
+	lns, err := listenTCPMulti(addr, deferSec)
 	if err != nil {
 		if r.ListenPort < 1024 {
 			return nil, fmt.Errorf("failed to bind route #%d on privileged port %s (run as root or grant cap_net_bind_service): %w", r.ID, addr, err)
 		}
 		return nil, fmt.Errorf("failed to bind route #%d on %s: %w", r.ID, addr, err)
 	}
-	return ln, nil
+	return &routeBinding{tcpListeners: lns}, nil
 }
 
-func (e *Engine) activateRouteListener(r *route, ln net.Listener) {
-	r.listener = ln
+func (e *Engine) activateRouteBinding(r *route, b *routeBinding) {
+	if len(b.udpConns) > 0 {
+		srv := newUDPRouteServer(e, r, b.udpConns)
+		r.udpServer = srv
+		srv.start()
+		fmt.Printf("[ROUTE-UDP] Active Endpoint #%d (%s | %s) listening on %s (%d socket(s)) -> Origin %s:%d\n",
+			r.ID, r.Name, r.Protocol, b.udpConns[0].LocalAddr(), len(b.udpConns), r.OriginIP, r.OriginPort)
+		return
+	}
+
+	if len(b.tcpListeners) == 0 {
+		return
+	}
+	r.listener = b.tcpListeners[0]
+	if len(b.tcpListeners) > 1 {
+		r.extraListeners = b.tcpListeners[1:]
+	} else {
+		r.extraListeners = nil
+	}
 	if r.IsPrimary {
-		e.listener = ln
+		e.listener = r.listener
 	}
 	r.stopListener = make(chan struct{})
 	stopCh := r.stopListener
 
-	go func(route *route, listener net.Listener, stop <-chan struct{}) {
-		for {
-			conn, err := listener.Accept()
-			if err != nil {
-				select {
-				case <-stop:
-					return
-				case <-e.stopChan:
-					return
-				default:
-					time.Sleep(25 * time.Millisecond)
-					continue
+	for _, ln := range b.tcpListeners {
+		go func(route *route, listener net.Listener, stop <-chan struct{}) {
+			for {
+				conn, err := listener.Accept()
+				if err != nil {
+					select {
+					case <-stop:
+						return
+					case <-e.stopChan:
+						return
+					default:
+						time.Sleep(25 * time.Millisecond)
+						continue
+					}
 				}
+				e.dispatchClient(conn, route)
 			}
-			e.dispatchClient(conn, route)
-		}
-	}(r, ln, stopCh)
+		}(r, ln, stopCh)
+	}
 
-	fmt.Printf("[ROUTE] Active Endpoint #%d (%s) listening on %s -> Origin %s:%d\n",
-		r.ID, r.Name, ln.Addr(), r.OriginIP, r.OriginPort)
+	fmt.Printf("[ROUTE] Active Endpoint #%d (%s | %s) listening on %s (%d acceptor(s)) -> Origin %s:%d\n",
+		r.ID, r.Name, r.Protocol, r.listener.Addr(), len(b.tcpListeners), r.OriginIP, r.OriginPort)
 }
 
 func (e *Engine) stopRouteListener(r *route) {
+	if r.udpServer != nil {
+		r.udpServer.stop()
+		r.udpServer = nil
+	}
 	if r.stopListener != nil {
 		close(r.stopListener)
 		r.stopListener = nil
@@ -331,6 +392,10 @@ func (e *Engine) stopRouteListener(r *route) {
 		_ = r.listener.Close()
 		r.listener = nil
 	}
+	for _, ln := range r.extraListeners {
+		_ = ln.Close()
+	}
+	r.extraListeners = nil
 }
 
 // GetRoutes returns snapshots of all configured routes.
@@ -356,7 +421,7 @@ func (e *Engine) AddRoute(name, domain string, listenPort int, originIP string, 
 	return e.AddRouteWithBind(name, domain, "", listenPort, originIP, originPort, protocol, proxyProto, inspectionMode)
 }
 
-// AddRouteWithBind provisions a new Firewall Endpoint bound to any custom IP and any TCP port (1..65535).
+// AddRouteWithBind provisions a new Firewall Endpoint bound to any custom IP and any TCP/UDP port (1..65535).
 func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string) (Route, error) {
 	originIP = strings.TrimSpace(originIP)
 	if originIP == "" || originPort <= 0 || originPort > 65535 {
@@ -370,6 +435,11 @@ func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort in
 		return Route{}, err
 	}
 
+	if strings.TrimSpace(protocol) == "" {
+		protocol = "TCP+SYN"
+	}
+	protoNorm := strings.ToUpper(strings.TrimSpace(protocol))
+
 	e.routesMu.Lock()
 	defer e.routesMu.Unlock()
 
@@ -377,18 +447,18 @@ func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort in
 	effHost := effectiveBindHost(cleanHost, cfg.FirewallHost)
 
 	if listenPort > 0 {
-		if cfg.WebEnabled && bindConflicts(effHost, listenPort, cfg.WebHost, cfg.WebPort) {
+		if !isUDPProtocol(protoNorm) && cfg.WebEnabled && bindConflicts(effHost, listenPort, cfg.WebHost, cfg.WebPort) {
 			return Route{}, fmt.Errorf("listen %s:%d conflicts with Web Control Plane on %s:%d", effHost, listenPort, cfg.WebHost, cfg.WebPort)
 		}
 		for _, existing := range e.routes {
 			exHost := effectiveBindHost(existing.ListenHost, cfg.FirewallHost)
-			if bindConflicts(effHost, listenPort, exHost, existing.ListenPort) {
-				return Route{}, fmt.Errorf("firewall bind %s:%d conflicts with route '%s' (%s:%d)", effHost, listenPort, existing.Name, exHost, existing.ListenPort)
+			if bindConflictsProto(effHost, listenPort, protoNorm, exHost, existing.ListenPort, existing.Protocol) {
+				return Route{}, fmt.Errorf("firewall bind %s:%d (%s) conflicts with route '%s' (%s:%d)", effHost, listenPort, protoNorm, existing.Name, exHost, existing.ListenPort)
 			}
 		}
 	}
 
-	finalPort := e.allocateNextPortLocked(listenPort, effHost)
+	finalPort := e.allocateNextPortLocked(listenPort, effHost, protoNorm)
 	maxID := 0
 	for _, r := range e.routes {
 		if r.ID > maxID {
@@ -410,9 +480,6 @@ func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort in
 			domain = "fw.edge-node.vn"
 		}
 	}
-	if protocol == "" {
-		protocol = "TCP+SYN"
-	}
 	if proxyProto == "" {
 		proxyProto = "inherit"
 	}
@@ -428,7 +495,7 @@ func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort in
 		ListenPort:     finalPort,
 		OriginIP:       originIP,
 		OriginPort:     originPort,
-		Protocol:       strings.ToUpper(strings.TrimSpace(protocol)),
+		Protocol:       protoNorm,
 		ProxyProtocol:  strings.ToLower(strings.TrimSpace(proxyProto)),
 		InspectionMode: strings.ToLower(strings.TrimSpace(inspectionMode)),
 		Enabled:        true,
@@ -464,7 +531,7 @@ func (e *Engine) UpdateRoute(id int, name, domain string, listenPort int, origin
 	return e.UpdateRouteWithBind(id, name, domain, nil, listenPort, originIP, originPort, protocol, proxyProto, inspectionMode, enabled)
 }
 
-// UpdateRouteWithBind modifies ANY route (including Primary Route #1) with custom ListenHost and custom ListenPort (1..65535),
+// UpdateRouteWithBind modifies ANY route (including Primary Route #1) with custom ListenHost and ListenPort (1..65535),
 // performing safe zero-downtime hot-rebind with automatic rollback if the new IP:port fails to bind.
 func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *string, listenPort int, originIP string, originPort int, protocol, proxyProto, inspectionMode string, enabled *bool) (Route, error) {
 	if listenPort < 0 || listenPort > 65535 {
@@ -509,10 +576,17 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 		desiredPort = listenPort
 		bindChanged = true
 	}
+	desiredProto := target.Protocol
+	if strings.TrimSpace(protocol) != "" {
+		desiredProto = strings.ToUpper(strings.TrimSpace(protocol))
+		if isUDPProtocol(desiredProto) != isUDPProtocol(target.Protocol) {
+			bindChanged = true
+		}
+	}
 
 	if bindChanged {
 		effDesiredHost := effectiveBindHost(desiredHost, cfg.FirewallHost)
-		if cfg.WebEnabled && bindConflicts(effDesiredHost, desiredPort, cfg.WebHost, cfg.WebPort) {
+		if !isUDPProtocol(desiredProto) && cfg.WebEnabled && bindConflicts(effDesiredHost, desiredPort, cfg.WebHost, cfg.WebPort) {
 			return Route{}, fmt.Errorf("listen %s:%d conflicts with Web Control Plane on %s:%d", effDesiredHost, desiredPort, cfg.WebHost, cfg.WebPort)
 		}
 		for _, other := range e.routes {
@@ -520,7 +594,7 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 				continue
 			}
 			exHost := effectiveBindHost(other.ListenHost, cfg.FirewallHost)
-			if bindConflicts(effDesiredHost, desiredPort, exHost, other.ListenPort) {
+			if bindConflictsProto(effDesiredHost, desiredPort, desiredProto, exHost, other.ListenPort, other.Protocol) {
 				return Route{}, fmt.Errorf("bind %s:%d is already in use by %s (%s:%d)", effDesiredHost, desiredPort, other.Name, exHost, other.ListenPort)
 			}
 		}
@@ -541,7 +615,7 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 		target.OriginPort = originPort
 	}
 	if strings.TrimSpace(protocol) != "" {
-		target.Protocol = strings.ToUpper(strings.TrimSpace(protocol))
+		target.Protocol = desiredProto
 	}
 	if strings.TrimSpace(proxyProto) != "" {
 		target.ProxyProtocol = strings.ToLower(strings.TrimSpace(proxyProto))
@@ -553,12 +627,11 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 		target.Enabled = *enabled
 	}
 
-	// Safe zero-downtime hot-rebind for BOTH Primary Route #1 and secondary routes when engine is running
 	if e.running || e.listener != nil {
-		var replacement net.Listener
-		if target.Enabled && (bindChanged || target.listener == nil) {
+		var replacement *routeBinding
+		if target.Enabled && (bindChanged || !target.isBound()) {
 			var err error
-			replacement, err = e.bindRouteListener(target)
+			replacement, err = e.bindRouteEndpoint(target)
 			if err != nil {
 				target.Route = previous
 				return Route{}, err
@@ -568,11 +641,10 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 			e.stopRouteListener(target)
 		}
 		if replacement != nil {
-			e.activateRouteListener(target, replacement)
+			e.activateRouteBinding(target, replacement)
 		}
 	}
 
-	// Sync primary route changes back to config.txt
 	if target.IsPrimary {
 		e.cfgMgr.Update(func(c *config.Config) {
 			if target.ListenHost != "" {
@@ -634,7 +706,7 @@ func (e *Engine) DeleteRoute(id int) error {
 	return err
 }
 
-// PingOrigin checks TCP connectivity and latency (in ms) to a route's Origin Server.
+// PingOrigin checks connectivity and latency (in ms) to a route's Origin Server.
 func (e *Engine) PingOrigin(id int) (Route, error) {
 	e.routesMu.RLock()
 	var target *route
@@ -650,15 +722,27 @@ func (e *Engine) PingOrigin(id int) (Route, error) {
 	}
 
 	addr := net.JoinHostPort(target.OriginIP, strconv.Itoa(target.OriginPort))
+	isUDP := isUDPProtocol(target.Protocol)
 	e.routesMu.RUnlock()
+
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", addr, 2500*time.Millisecond)
+	var err error
+	if isUDP {
+		var conn net.Conn
+		conn, err = net.DialTimeout("udp", addr, 1500*time.Millisecond)
+		if conn != nil {
+			_ = conn.Close()
+		}
+	} else {
+		var conn net.Conn
+		conn, err = net.DialTimeout("tcp", addr, 2500*time.Millisecond)
+		if conn != nil {
+			_ = conn.Close()
+		}
+	}
 	elapsed := time.Since(start).Milliseconds()
 	if elapsed == 0 && err == nil {
 		elapsed = 1
-	}
-	if conn != nil {
-		_ = conn.Close()
 	}
 
 	e.routesMu.RLock()

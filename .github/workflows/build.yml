@@ -24,13 +24,15 @@ jobs:
     - name: Set up Go
       uses: actions/setup-go@v5
       with:
-        go-version: '1.22'
+        go-version: '1.26'
 
-    - name: Run Tests
-      run: go test -v ./...
+    - name: Vet & Run Tests
+      run: |
+        go vet ./...
+        go test -v ./...
 
     - name: Verify XDP in the Linux kernel
-      run: sudo env FIREWALL_TEST_XDP=1 GOMODCACHE="$(go env GOMODCACHE)" "$(command -v go)" test -v ./pkg/kernel -run '^TestXDP(Packets|TCPAmpDefense|ConcurrentUDPBudget)$'
+      run: sudo env FIREWALL_TEST_XDP=1 GOMODCACHE="$(go env GOMODCACHE)" "$(command -v go)" test -v ./pkg/kernel -run '^TestXDP(Packets|TCPAmpDefense|ConcurrentUDPBudget|UDPShieldAndGeoIP)$'
 
     - name: Build Windows Binary
       env:
@@ -42,7 +44,9 @@ jobs:
       env:
         GOOS: linux
         GOARCH: amd64
-      run: go build -ldflags="-s -w" -o bin/firewall-linux-amd64 ./cmd/firewall
+      run: |
+        go build -ldflags="-s -w" -o bin/firewall-linux-amd64 ./cmd/firewall
+        chmod +x bin/firewall-linux-amd64 bin/optimize-vps.sh
 
     - name: Create Release and Upload Assets
       uses: softprops/action-gh-release@v2

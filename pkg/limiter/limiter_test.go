@@ -2,6 +2,7 @@ package limiter
 
 import (
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -78,5 +79,22 @@ func TestConcurrentGlobalActiveLimit(t *testing.T) {
 	wg.Wait()
 	if got := admitted.Load(); got != 1 || l.GlobalActive() != 1 {
 		t.Fatalf("admitted %d, active %d, want 1", got, l.GlobalActive())
+	}
+}
+
+func BenchmarkLimiterShardedPacketRate(b *testing.B) {
+	cfg := config.DefaultConfig()
+	cfg.MaxGlobalActive = 100000
+	cfg.MaxGlobalConnRate = 1000000
+	cfg.MaxMsgsPerSecExternal = 10000000
+	cfg.MaxBytesPerSec = 1 << 40
+	l := New()
+	defer l.Stop()
+	addr := netip.MustParseAddr("198.51.100.7")
+	_, _ = l.CheckAndRecordAddr(addr, false, cfg)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		l.CheckAddrPacketRate(addr, 128, false, cfg)
 	}
 }

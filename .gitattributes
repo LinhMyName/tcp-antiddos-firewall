@@ -1,0 +1,10 @@
+# Ensure shell scripts and Linux assets always keep LF line endings across Windows/Linux checkouts
+*.sh text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.go text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.o binary
+*.exe binary
+firewall-linux-amd64 binary

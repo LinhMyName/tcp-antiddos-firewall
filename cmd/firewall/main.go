@@ -27,7 +27,7 @@ func main() {
 	geoipFlag := flag.String("geoip", "", "Enable/disable GeoIP international blocker (true/false)")
 	countriesFlag := flag.String("countries", "", "Allowed ISO country codes separated by comma (e.g. VN or VN,SG,JP)")
 	geoipDirFlag := flag.String("geoip-dir", "", "GeoIP filtering direction: both, in, out")
-	xdpInterface := flag.String("xdp-interface", "", "Linux Ethernet interface for XDP ingress filtering, e.g. eth0")
+	xdpInterface := flag.String("xdp-interface", "", "Linux Ethernet interface for XDP ingress filtering (e.g. eth0, ens3, or 'auto')")
 	xdpGeneric := flag.Bool("xdp-generic", false, "Use generic XDP when the NIC driver does not support native XDP")
 	xdpUDP := flag.String("xdp-udp-limits", "", "UDP port:packets_per_second pairs (0 drops all UDP on that port)")
 	xdpTCPSyn := flag.String("xdp-tcp-syn-limits", "", "Optional TCP port:syn_pps overrides for XDP SYN flood limiting (0 drops all SYN on that port)")
@@ -129,16 +129,31 @@ func main() {
 		engine.SetExtraXDPTCPLimits(tcpSynLimits)
 	}
 	if *xdpInterface != "" {
-		tcpCfg := engine.BuildXDPTCPConfig()
-		if err := engine.Kernel().StartXDP(*xdpInterface, *xdpGeneric, limits, tcpCfg); err != nil {
-			fmt.Printf("[WARN] XDP inactive on %s, UDP/TCP-Amp XDP filters unavailable: %v\n", *xdpInterface, err)
-		} else {
-			mode := "native"
-			if *xdpGeneric {
-				mode = "generic"
+		ifaceName := strings.TrimSpace(*xdpInterface)
+		if strings.EqualFold(ifaceName, "auto") {
+			detected, detErr := kernel.DetectDefaultXDPInterface()
+			if detErr != nil {
+				fmt.Printf("[WARN] XDP auto-detect failed, running without XDP: %v\n", detErr)
+				ifaceName = ""
+			} else {
+				ifaceName = detected
+				fmt.Printf("[XDP] Auto-detected default Ethernet interface: %s\n", ifaceName)
 			}
-			fmt.Printf("[XDP] Active on %s in %s mode (%d UDP port(s), %d TCP-Amp protected port(s), global SYN-ACK cap=%d/s)\n",
-				*xdpInterface, mode, len(limits), len(tcpCfg.ProtectedPorts)+len(tcpCfg.StrictSynPorts), tcpCfg.SynAckGlobal)
+		}
+		if ifaceName != "" {
+			tcpCfg := engine.BuildXDPTCPConfig()
+			if err := engine.Kernel().StartXDP(ifaceName, *xdpGeneric, limits, tcpCfg); err != nil {
+				fmt.Printf("[WARN] XDP inactive on %s, UDP/TCP-Amp XDP filters unavailable: %v\n", ifaceName, err)
+			} else {
+				engine.SyncXDPPostAttach()
+				mode := "native"
+				if *xdpGeneric {
+					mode = "generic"
+				}
+				fmt.Printf("[XDP] Active on %s in %s mode (%d UDP port(s), %d TCP-Amp protected port(s), UDP shield=%v policy=%s, global SYN-ACK cap=%d/s)\n",
+					ifaceName, mode, len(limits)+len(tcpCfg.UDP.PortPolicies), len(tcpCfg.ProtectedPorts)+len(tcpCfg.StrictSynPorts),
+					tcpCfg.UDP.Enabled, tcpCfg.UDP.DefaultPolicy, tcpCfg.SynAckGlobal)
+			}
 		}
 	}
 	webSrv := web.NewServer(engine)

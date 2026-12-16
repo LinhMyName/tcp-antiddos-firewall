@@ -8,10 +8,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // Config represents all configuration options for the Anti-DDoS Firewall.
+// Treat snapshots returned by Manager.Get() as immutable.
 type Config struct {
 	// Network binding
 	FirewallHost string
@@ -31,6 +33,7 @@ type Config struct {
 
 	// Defense Layer ON/OFF Toggles (Real-time switchable from Web UI & config.txt)
 	LayerTCPAmpEnabled    bool
+	LayerUDPShieldEnabled bool
 	LayerSignatureEnabled bool
 	LayerHalfOpenEnabled  bool
 	LayerSlowlorisEnabled bool
@@ -38,10 +41,26 @@ type Config struct {
 	LayerSurgeEnabled     bool
 	LockdownWhitelistOnly bool
 
-	// TCP Amplification / Reflection (SYN-ACK / RST / SYN Flood) Shield
+	// TCP Amplification / Reflection / SYNPROXY Shield (XDP / Kernel)
 	TCPAmpSynLimitPerSec  int
 	TCPAmpSynAckGlobalPPS int
 	TCPAmpRstGlobalPPS    int
+	XDPSynProxyEnabled    bool
+	XDPGeoIPEnforce       bool
+	ICMPGlobalPPS         int
+
+	// UDP Multi-Layer Shield & Reverse Proxy Tuning (XDP / Kernel / Userspace)
+	UDPDropFragments     bool
+	UDPBlockAmplifiers   bool
+	UDPDefaultPolicy     string // "drop", "ratelimit", "pass"
+	UDPGlobalPPS         int
+	UDPPerIPPPS          int
+	UDPPerIPBPS          int64
+	UDPPortLimits        string // e.g. "27015:5000,19132:3000,1900:0"
+	UDPMinPayloadBytes   int
+	UDPMaxPayloadBytes   int
+	UDPSessionTimeoutSec time.Duration
+	UDPCookieChallenge   bool
 
 	// Connection limits per IP (Whitelisted)
 	MaxConnPerIP int
@@ -96,7 +115,7 @@ type Config struct {
 	GeoIPDirection        string   // "both", "in", "out"
 	GeoIPAllowedCountries []string // e.g., ["VN"] or ["VN", "SG", "JP"]
 	GeoIPBlockedCountries []string // e.g., ["CN", "RU"]
-	GeoIPKernelEnforce    bool     // Enforce GeoIP at OS kernel level (Linux ipset/iptables)
+	GeoIPKernelEnforce    bool     // Enforce GeoIP at OS kernel / XDP level
 	GeoIPDataDir          string   // Directory for country CIDR zone files
 
 	// Reload & Stats
@@ -109,7 +128,7 @@ type Config struct {
 	BlacklistFile string
 }
 
-// DefaultConfig returns reasonable defaults matching v3.9.0 specs.
+// DefaultConfig returns hardened defaults for v4.0.0.
 func DefaultConfig() *Config {
 	return &Config{
 		FirewallHost:           "0.0.0.0",
@@ -123,6 +142,7 @@ func DefaultConfig() *Config {
 		WebAdminPass:           "admin",
 		ProxyProtocol:          "off",
 		LayerTCPAmpEnabled:     true,
+		LayerUDPShieldEnabled:  true,
 		LayerSignatureEnabled:  true,
 		LayerHalfOpenEnabled:   true,
 		LayerSlowlorisEnabled:  true,
@@ -132,6 +152,20 @@ func DefaultConfig() *Config {
 		TCPAmpSynLimitPerSec:   1000,
 		TCPAmpSynAckGlobalPPS:  500,
 		TCPAmpRstGlobalPPS:     500,
+		XDPSynProxyEnabled:     true,
+		XDPGeoIPEnforce:        true,
+		ICMPGlobalPPS:          50,
+		UDPDropFragments:       true,
+		UDPBlockAmplifiers:     true,
+		UDPDefaultPolicy:       "ratelimit",
+		UDPGlobalPPS:           5000,
+		UDPPerIPPPS:            300,
+		UDPPerIPBPS:            2 * 1024 * 1024, // 2 MB/s per source IP
+		UDPPortLimits:          "",
+		UDPMinPayloadBytes:     1,
+		UDPMaxPayloadBytes:     1472,
+		UDPSessionTimeoutSec:   30 * time.Second,
+		UDPCookieChallenge:     false,
 		MaxConnPerIP:           200,
 		MaxConnRate:            100,
 		MaxConnPerExternalIP:   5,
@@ -154,7 +188,7 @@ func DefaultConfig() *Config {
 		SlowlorisMinBytes:      100,
 		SubnetBlockThreshold24: 3,
 		SubnetBlockThreshold16: 2,
-		ClusterDetectMinIPs:    10,
+		ClusterDetectMinIPs:    60,
 		ClusterDetectWindowSec: 5 * time.Second,
 		SurgeMultiplier:        3.0,
 		SurgeCooldownSec:       30 * time.Second,
@@ -176,23 +210,34 @@ func DefaultConfig() *Config {
 	}
 }
 
-// Manager manages dynamic config loading with thread-safe atomic access.
+func cloneConfig(src *Config) *Config {
+	cp := *src
+	if src.GeoIPAllowedCountries != nil {
+		cp.GeoIPAllowedCountries = append([]string(nil), src.GeoIPAllowedCountries...)
+	}
+	if src.GeoIPBlockedCountries != nil {
+		cp.GeoIPBlockedCountries = append([]string(nil), src.GeoIPBlockedCountries...)
+	}
+	return &cp
+}
+
+// Manager manages dynamic config loading with lock-free atomic snapshot reads.
 type Manager struct {
-	mu      sync.RWMutex
-	cfg     *Config
+	mu      sync.Mutex
+	snap    atomic.Pointer[Config]
 	path    string
 	lastMod time.Time
 }
 
 // NewManager creates a new config manager.
 func NewManager(path string) (*Manager, error) {
+	def := DefaultConfig()
+	def.ConfigFile = path
 	m := &Manager{
-		cfg:  DefaultConfig(),
 		path: path,
 	}
-	m.cfg.ConfigFile = path
+	m.snap.Store(def)
 	if err := m.Load(); err != nil {
-		// If file doesn't exist, create default config file
 		if os.IsNotExist(err) {
 			if err := m.SaveDefault(path); err != nil {
 				return nil, err
@@ -207,30 +252,34 @@ func NewManager(path string) (*Manager, error) {
 	return m, nil
 }
 
-// Get returns the current active configuration snapshot.
+// Get returns the current active immutable configuration snapshot with zero locks and zero allocations.
 func (m *Manager) Get() *Config {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	cfgCopy := *m.cfg
-	if m.cfg.GeoIPAllowedCountries != nil {
-		cfgCopy.GeoIPAllowedCountries = append([]string(nil), m.cfg.GeoIPAllowedCountries...)
-	}
-	if m.cfg.GeoIPBlockedCountries != nil {
-		cfgCopy.GeoIPBlockedCountries = append([]string(nil), m.cfg.GeoIPBlockedCountries...)
-	}
-	return &cfgCopy
+	return m.snap.Load()
 }
 
-// Update applies a mutation function to the active configuration safely.
+// Update applies a mutation function to a cloned config and atomically publishes it.
 func (m *Manager) Update(fn func(*Config)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	fn(m.cfg)
+	next := cloneConfig(m.snap.Load())
+	fn(next)
+	m.snap.Store(next)
 }
 
 func parseBool(val string) bool {
 	v := strings.ToLower(strings.TrimSpace(val))
 	return v == "true" || v == "1" || v == "yes" || v == "on"
+}
+
+func normalizeUDPPolicy(val string) string {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "drop", "block", "deny":
+		return "drop"
+	case "pass", "allow", "off":
+		return "pass"
+	default:
+		return "ratelimit"
+	}
 }
 
 // Load reads and parses the config file.
@@ -252,14 +301,13 @@ func (m *Manager) Load() error {
 	}
 	defer file.Close()
 
-	newCfg := *m.cfg
+	newCfg := cloneConfig(m.snap.Load())
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		// Strip inline comments
 		if idx := strings.Index(line, "#"); idx != -1 {
 			line = strings.TrimSpace(line[:idx])
 		}
@@ -310,6 +358,8 @@ func (m *Manager) Load() error {
 			}
 		case "layer_tcpamp_enabled":
 			newCfg.LayerTCPAmpEnabled = parseBool(val)
+		case "layer_udp_shield_enabled":
+			newCfg.LayerUDPShieldEnabled = parseBool(val)
 		case "tcpamp_syn_limit_per_sec":
 			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
 				newCfg.TCPAmpSynLimitPerSec = n
@@ -322,6 +372,48 @@ func (m *Manager) Load() error {
 			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
 				newCfg.TCPAmpRstGlobalPPS = n
 			}
+		case "xdp_synproxy_enabled":
+			newCfg.XDPSynProxyEnabled = parseBool(val)
+		case "xdp_geoip_enforce":
+			newCfg.XDPGeoIPEnforce = parseBool(val)
+		case "icmp_global_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.ICMPGlobalPPS = n
+			}
+		case "udp_drop_fragments":
+			newCfg.UDPDropFragments = parseBool(val)
+		case "udp_block_amplifiers":
+			newCfg.UDPBlockAmplifiers = parseBool(val)
+		case "udp_default_policy":
+			newCfg.UDPDefaultPolicy = normalizeUDPPolicy(val)
+		case "udp_global_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.UDPGlobalPPS = n
+			}
+		case "udp_per_ip_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.UDPPerIPPPS = n
+			}
+		case "udp_per_ip_bps":
+			if n, err := strconv.ParseInt(val, 10, 64); err == nil && n >= 0 {
+				newCfg.UDPPerIPBPS = n
+			}
+		case "udp_port_limits":
+			newCfg.UDPPortLimits = val
+		case "udp_min_payload_bytes":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.UDPMinPayloadBytes = n
+			}
+		case "udp_max_payload_bytes":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.UDPMaxPayloadBytes = n
+			}
+		case "udp_session_timeout_sec":
+			if s, err := strconv.Atoi(val); err == nil && s > 0 {
+				newCfg.UDPSessionTimeoutSec = time.Duration(s) * time.Second
+			}
+		case "udp_cookie_challenge":
+			newCfg.UDPCookieChallenge = parseBool(val)
 		case "layer_signature_enabled":
 			newCfg.LayerSignatureEnabled = parseBool(val)
 		case "layer_halfopen_enabled":
@@ -508,23 +600,23 @@ func (m *Manager) Load() error {
 	if err := scanner.Err(); err != nil {
 		return err
 	}
-	m.cfg = &newCfg
+	m.snap.Store(newCfg)
 	m.lastMod = info.ModTime()
 	return nil
 }
 
 // Save writes the current active configuration to disk.
 func (m *Manager) Save() error {
-	m.mu.RLock()
-	cfg := *m.cfg
+	m.mu.Lock()
+	cfg := m.snap.Load()
 	path := m.path
-	m.mu.RUnlock()
+	m.mu.Unlock()
 
 	allowed := strings.Join(cfg.GeoIPAllowedCountries, ",")
 	blocked := strings.Join(cfg.GeoIPBlockedCountries, ",")
 
-	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v3.9.0
-# Cross-Platform TCP Reverse Proxy & Cyber Control Plane (Linux / Windows)
+	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v4.0.0
+# Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
 # NETWORK & BINDING CONFIGURATION (Primary Endpoint)
@@ -546,13 +638,14 @@ web_admin_pass=%s
 # ============================================================
 # PROXY PROTOCOL (Day IP that cua Client ve Backend Server)
 # ============================================================
-# off: Tat (mac dinh) | v1: Text header | v2: Binary header
+# off: Tat (mac dinh) | v1: Text header | v2: Binary header (TCP + UDP)
 proxy_protocol=%s
 
 # ============================================================
 # DEFENSE LAYER SWITCHES (ON / OFF Real-time Toggles)
 # ============================================================
 layer_tcpamp_enabled=%v
+layer_udp_shield_enabled=%v
 layer_signature_enabled=%v
 layer_halfopen_enabled=%v
 layer_slowloris_enabled=%v
@@ -561,11 +654,29 @@ layer_surge_enabled=%v
 lockdown_whitelist_only=%v
 
 # ============================================================
-# TCP AMPLIFICATION & SYN-ACK REFLECTION SHIELD (XDP / Kernel)
+# TCP AMPLIFICATION, SYNPROXY & ICMP SHIELD (XDP / Kernel)
 # ============================================================
 tcpamp_syn_limit_per_sec=%d
 tcpamp_synack_global_pps=%d
 tcpamp_rst_global_pps=%d
+xdp_synproxy_enabled=%v
+xdp_geoip_enforce=%v
+icmp_global_pps=%d
+
+# ============================================================
+# UDP MULTI-LAYER SHIELD & REVERSE PROXY (XDP / Kernel / Go)
+# ============================================================
+udp_drop_fragments=%v
+udp_block_amplifiers=%v
+udp_default_policy=%s
+udp_global_pps=%d
+udp_per_ip_pps=%d
+udp_per_ip_bps=%d
+udp_port_limits=%s
+udp_min_payload_bytes=%d
+udp_max_payload_bytes=%d
+udp_session_timeout_sec=%d
+udp_cookie_challenge=%v
 
 # ============================================================
 # CONNECTION LIMITS (Per IP)
@@ -621,7 +732,7 @@ geoip_kernel_enforce=%v
 geoip_data_dir=%s
 
 # ============================================================
-# KERNEL-LEVEL BLOCKING (Windows netsh / Linux iptables)
+# KERNEL-LEVEL BLOCKING (Linux XDP/nftables/ipset | Windows WFP/Firewall)
 # ============================================================
 kernel_block_enabled=%v
 kernel_block_min_level=%d
@@ -644,6 +755,7 @@ stats_interval_sec=%d
 		cfg.WebAdminPass,
 		cfg.ProxyProtocol,
 		cfg.LayerTCPAmpEnabled,
+		cfg.LayerUDPShieldEnabled,
 		cfg.LayerSignatureEnabled,
 		cfg.LayerHalfOpenEnabled,
 		cfg.LayerSlowlorisEnabled,
@@ -653,6 +765,20 @@ stats_interval_sec=%d
 		cfg.TCPAmpSynLimitPerSec,
 		cfg.TCPAmpSynAckGlobalPPS,
 		cfg.TCPAmpRstGlobalPPS,
+		cfg.XDPSynProxyEnabled,
+		cfg.XDPGeoIPEnforce,
+		cfg.ICMPGlobalPPS,
+		cfg.UDPDropFragments,
+		cfg.UDPBlockAmplifiers,
+		cfg.UDPDefaultPolicy,
+		cfg.UDPGlobalPPS,
+		cfg.UDPPerIPPPS,
+		cfg.UDPPerIPBPS,
+		cfg.UDPPortLimits,
+		cfg.UDPMinPayloadBytes,
+		cfg.UDPMaxPayloadBytes,
+		int(cfg.UDPSessionTimeoutSec.Seconds()),
+		cfg.UDPCookieChallenge,
 		cfg.MaxConnPerIP,
 		cfg.MaxConnRate,
 		cfg.MaxConnPerExternalIP,

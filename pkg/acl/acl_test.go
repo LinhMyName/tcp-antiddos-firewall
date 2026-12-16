@@ -1,7 +1,9 @@
 package acl
 
 import (
+	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -44,5 +46,25 @@ func TestAccessControl(t *testing.T) {
 	blDyn, dynReason := ac.IsBlacklisted(net.ParseIP("5.6.7.8"))
 	if !blDyn || dynReason != "DDoS bot" {
 		t.Errorf("5.6.7.8 should be dynamically blacklisted")
+	}
+	ac.Stop()
+}
+
+func BenchmarkACLCheckAddr_10kCIDRs(b *testing.B) {
+	tmpDir := b.TempDir()
+	ac := New(filepath.Join(tmpDir, "wl.txt"), filepath.Join(tmpDir, "bl.txt"))
+	defer ac.Stop()
+	for i := 0; i < 10000; i++ {
+		cidr := fmt.Sprintf("100.%d.%d.0/24", (i>>8)&0xFF, i&0xFF)
+		_ = ac.AddBlacklist(cidr, "bench")
+	}
+	target := netip.MustParseAddr("100.35.120.42")
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, bl, _ := ac.CheckAddr(target)
+		if !bl {
+			b.Fatal("expected match")
+		}
 	}
 }

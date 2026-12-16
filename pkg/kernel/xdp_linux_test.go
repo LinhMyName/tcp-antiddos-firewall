@@ -328,3 +328,120 @@ func TestXDPConcurrentUDPBudget(t *testing.T) {
 		t.Fatalf("drops below UDP budget: %+v, %v", status, err)
 	}
 }
+
+func TestXDPUDPShieldAndGeoIP(t *testing.T) {
+	if os.Getenv("FIREWALL_TEST_XDP") != "1" {
+		t.Skip("requires a Linux kernel with BPF privileges")
+	}
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Fatal(err)
+	}
+	const gameUDPPort = 27015
+	cfg := XDPTCPConfig{
+		Enabled:              true,
+		DropInvalidTCP:       true,
+		StrictSynFingerprint: true,
+		ProtectedPorts:       map[uint16]uint32{9999: 1000},
+		UDP: XDPUDPConfig{
+			Enabled:         true,
+			DropFragments:   true,
+			BlockAmplifiers: true,
+			DefaultPolicy:   "drop",
+			PerIPPPS:        2,
+			MinPayloadBytes: 4,
+			MaxPayloadBytes: 1472,
+			ICMPGlobalPPS:   1,
+			PortPolicies: map[uint16]XDPUDPPortPolicy{
+				gameUDPPort: {Protected: true, PPS: 1000, PerIPPPS: 2},
+			},
+		},
+	}
+	objects, err := loadXDP(nil, cfg)
+	if err != nil {
+		var verifier *ebpf.VerifierError
+		if errors.As(err, &verifier) {
+			t.Fatalf("XDP verifier: %-30v", verifier)
+		}
+		t.Fatalf("load program: %+v", err)
+	}
+	defer objects.Close()
+
+	filter := &linuxXDP{
+		objects:        objects,
+		activeTCPPorts: make(map[uint16]struct{}),
+		activeUDPPorts: make(map[uint16]struct{}),
+		whitelistIPs:   make(map[xdpIPKey]struct{}),
+		whitelistNets:  make(map[xdpPrefixKey]struct{}),
+		geoAllowNets:   make(map[xdpPrefixKey]struct{}),
+		geoBlockNets:   make(map[xdpPrefixKey]struct{}),
+		lastTCPCfg:     cfg,
+	}
+	program := objects.Programs["firewall_xdp"]
+	const drop, pass = 1, 2
+	action := func(frame []byte) uint32 {
+		t.Helper()
+		res, _, err := program.Test(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	makeUDP := func(src netip.Addr, sport, dport uint16, payloadLen int, fragOff uint16) []byte {
+		const eth, ipLen, udpHdr = 14, 20, 8
+		frame := make([]byte, eth+ipLen+udpHdr+payloadLen)
+		binary.BigEndian.PutUint16(frame[12:], 0x0800)
+		ip := frame[eth:]
+		ip[0], ip[9] = 0x45, 17
+		binary.BigEndian.PutUint16(ip[2:], uint16(ipLen+udpHdr+payloadLen))
+		binary.BigEndian.PutUint16(ip[6:], fragOff)
+		copy(ip[12:16], src.AsSlice())
+		udp := ip[ipLen:]
+		binary.BigEndian.PutUint16(udp[0:], sport)
+		binary.BigEndian.PutUint16(udp[2:], dport)
+		binary.BigEndian.PutUint16(udp[4:], uint16(udpHdr+payloadLen))
+		return frame
+	}
+
+	attacker := netip.MustParseAddr("198.51.100.50")
+	player := netip.MustParseAddr("203.0.113.10")
+
+	// 1. Fragmented UDP flood -> DROP_IP_FRAGMENT
+	if got := action(makeUDP(attacker, 50000, gameUDPPort, 32, 0x2000)); got != drop {
+		t.Fatalf("fragmented UDP: got %d, want drop", got)
+	}
+	// 2. UDP amplification reflector (Memcached sport 11211, DNS sport 53 -> protected port) -> DROP_UDP_AMP
+	if got := action(makeUDP(attacker, 11211, gameUDPPort, 64, 0)); got != drop {
+		t.Fatalf("memcached amp UDP: got %d, want drop", got)
+	}
+	if got := action(makeUDP(attacker, 53, gameUDPPort, 64, 0)); got != drop {
+		t.Fatalf("dns amp UDP to protected port: got %d, want drop", got)
+	}
+	// 3. Unconfigured random UDP port with default=drop -> DROP_UDP_DEFAULT
+	if got := action(makeUDP(attacker, 50000, 44444, 32, 0)); got != drop {
+		t.Fatalf("random UDP port under default=drop: got %d, want drop", got)
+	}
+	// 4. Per-IP UDP limit drops attacker without hurting legitimate player!
+	_ = action(makeUDP(attacker, 50000, gameUDPPort, 32, 0))
+	_ = action(makeUDP(attacker, 50000, gameUDPPort, 32, 0))
+	if got := action(makeUDP(attacker, 50000, gameUDPPort, 32, 0)); got != drop {
+		t.Fatalf("attacker 3rd UDP packet exceeding per-IP limit: got %d, want drop", got)
+	}
+	if got := action(makeUDP(player, 50001, gameUDPPort, 32, 0)); got != pass {
+		t.Fatalf("legitimate player affected by attacker UDP flood: got %d, want pass", got)
+	}
+	// 5. Strict SYN fingerprint: tool-grade SYN with doff=20 & window=0 -> DROP_TCP_SYN_FINGERPRINT
+	if got := action(tcpTestFrame(attacker, 9999, 0x02, 5)); got != drop {
+		t.Fatalf("tool-grade SYN fingerprint: got %d, want drop", got)
+	}
+	// 6. XDP GeoIP allowlist drops non-allowed IP on BOTH TCP & UDP
+	if err := filter.syncGeoIP(true, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, nil); err != nil {
+		t.Fatalf("syncGeoIP: %v", err)
+	}
+	if got := action(makeUDP(attacker, 50000, gameUDPPort, 32, 0)); got != drop {
+		t.Fatalf("non-allowed GeoIP UDP: got %d, want drop", got)
+	}
+	if got := action(makeUDP(player, 50001, gameUDPPort, 32, 0)); got != pass {
+		t.Fatalf("allowed GeoIP UDP: got %d, want pass", got)
+	}
+}

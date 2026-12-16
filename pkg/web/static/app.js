@@ -33,8 +33,47 @@
     editingRouteId: 0,
     formDirty: false,
     lastRoutesHash: '',
-    lastEventsHash: ''
+    lastEventsHash: '',
+    authPromptOpen: false
   };
+
+  async function ensureAuthPrompt() {
+    if (state.authPromptOpen) return false;
+    state.authPromptOpen = true;
+    try {
+      const pass = window.prompt('Nhập mật khẩu quản trị Web Control Plane (web_admin_pass trong config.txt):', '');
+      if (pass === null) return false;
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        body: JSON.stringify({ password: pass })
+      });
+      const data = await res.json();
+      if (data.ok) {
+        showToast('Đăng nhập quản trị thành công');
+        return true;
+      }
+      showToast(data.error || 'Sai mật khẩu quản trị', true);
+      return false;
+    } catch {
+      return false;
+    } finally {
+      state.authPromptOpen = false;
+    }
+  }
+
+  async function apiFetch(url, options = {}) {
+    const opts = Object.assign({ credentials: 'same-origin' }, options);
+    const res = await fetch(url, opts);
+    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/lookup') {
+      const ok = await ensureAuthPrompt();
+      if (ok) {
+        return fetch(url, opts);
+      }
+    }
+    return res;
+  }
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -178,7 +217,7 @@
         });
 
         try {
-          const res = await fetch('/api/config', {
+          const res = await apiFetch('/api/config', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ [key]: val })
@@ -226,6 +265,11 @@
         tcpamp_syn_limit_per_sec: Number($('#cfgTcpAmpSyn')?.value || 0),
         tcpamp_synack_global_pps: Number($('#cfgTcpAmpSynAck')?.value || 0),
         tcpamp_rst_global_pps: Number($('#cfgTcpAmpRst')?.value || 0),
+        udp_default_policy: $('#cfgUdpDefaultPolicy')?.value || 'ratelimit',
+        udp_per_ip_pps: Number($('#cfgUdpPerIpPps')?.value || 300),
+        udp_global_pps: Number($('#cfgUdpGlobalPps')?.value || 5000),
+        udp_port_limits: ($('#cfgUdpPortLimits')?.value || '').trim(),
+        icmp_global_pps: Number($('#cfgIcmpGlobalPps')?.value || 50),
         max_conn_per_external_ip: Number($('#cfgMaxConnExt')?.value || 5),
         max_conn_rate_external: Number($('#cfgMaxRateExt')?.value || 3),
         max_msgs_per_sec_external: Number($('#cfgMaxMsgsExt')?.value || 50),
@@ -240,7 +284,7 @@
 
   async function saveConfigPayload(payload, successMsg) {
     try {
-      const res = await fetch('/api/config', {
+      const res = await apiFetch('/api/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -262,7 +306,7 @@
   // Telemetry Polling
   async function fetchOverview() {
     try {
-      const res = await fetch('/api/overview');
+      const res = await apiFetch('/api/overview');
       const data = await res.json();
       if (!data.ok) return;
 
@@ -401,6 +445,11 @@
       if ($('#cfgTcpAmpSyn')) $('#cfgTcpAmpSyn').value = cfg.tcpamp_syn_limit_per_sec ?? 1000;
       if ($('#cfgTcpAmpSynAck')) $('#cfgTcpAmpSynAck').value = cfg.tcpamp_synack_global_pps ?? 500;
       if ($('#cfgTcpAmpRst')) $('#cfgTcpAmpRst').value = cfg.tcpamp_rst_global_pps ?? 500;
+      if ($('#cfgUdpDefaultPolicy')) $('#cfgUdpDefaultPolicy').value = cfg.udp_default_policy || 'ratelimit';
+      if ($('#cfgUdpPerIpPps')) $('#cfgUdpPerIpPps').value = cfg.udp_per_ip_pps ?? 300;
+      if ($('#cfgUdpGlobalPps')) $('#cfgUdpGlobalPps').value = cfg.udp_global_pps ?? 5000;
+      if ($('#cfgUdpPortLimits')) $('#cfgUdpPortLimits').value = cfg.udp_port_limits || '';
+      if ($('#cfgIcmpGlobalPps')) $('#cfgIcmpGlobalPps').value = cfg.icmp_global_pps ?? 50;
       if ($('#cfgMaxConnExt')) $('#cfgMaxConnExt').value = cfg.max_conn_per_external_ip || 5;
       if ($('#cfgMaxRateExt')) $('#cfgMaxRateExt').value = cfg.max_conn_rate_external || 3;
       if ($('#cfgMaxMsgsExt')) $('#cfgMaxMsgsExt').value = cfg.max_msgs_per_sec_external || 50;
@@ -569,7 +618,7 @@
       chk.addEventListener('change', async () => {
         const id = Number(chk.getAttribute('data-route-toggle'));
         const enabled = chk.checked;
-        const res = await fetch('/api/routes', {
+        const res = await apiFetch('/api/routes', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id, enabled })
@@ -590,7 +639,7 @@
       btn.addEventListener('click', async () => {
         const id = Number(btn.getAttribute('data-ping-route'));
         btn.textContent = '...';
-        const res = await fetch('/api/routes/ping', {
+        const res = await apiFetch('/api/routes/ping', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ id })
@@ -635,7 +684,7 @@
     tbody.querySelectorAll('[data-del-route]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const id = Number(btn.getAttribute('data-del-route'));
-        const res = await fetch(`/api/routes?id=${id}`, { method: 'DELETE' });
+        const res = await apiFetch(`/api/routes?id=${id}`, { method: 'DELETE' });
         const data = await res.json();
         if (data.ok) {
           showToast(`Đã xóa Route #${id}`);
@@ -673,7 +722,7 @@
       };
 
       const method = id > 0 ? 'PATCH' : 'POST';
-      const res = await fetch('/api/routes', {
+      const res = await apiFetch('/api/routes', {
         method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
@@ -794,7 +843,7 @@
 
   async function loadACL() {
     try {
-      const res = await fetch('/api/acl');
+      const res = await apiFetch('/api/acl');
       const data = await res.json();
       if (!data.ok) return;
       renderACLLists(data.whitelist || [], data.blacklist || []);
@@ -843,7 +892,7 @@
   }
 
   async function updateACL(list, action, target, reason = '') {
-    const res = await fetch('/api/acl', {
+    const res = await apiFetch('/api/acl', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ list, action, target, reason })
@@ -878,7 +927,7 @@
     });
 
     $('#btnClearEvents')?.addEventListener('click', async () => {
-      await fetch('/api/events/clear', { method: 'POST' });
+      await apiFetch('/api/events/clear', { method: 'POST' });
       state.lastEventsHash = '';
       showToast('Đã xóa nhật ký sự kiện');
       fetchOverview();

@@ -1,5 +1,5 @@
-# Anti-DDoS High-Performance Firewall v3.9.0
-# Cross-Platform TCP Reverse Proxy & Cyber Control Plane (Linux / Windows)
+# Anti-DDoS High-Performance Firewall v4.0.0
+# Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
 # NETWORK & BINDING CONFIGURATION (Primary Endpoint)
@@ -34,6 +34,7 @@ proxy_protocol=off
 # DEFENSE LAYER SWITCHES (ON / OFF Real-time Toggles)
 # ============================================================
 layer_tcpamp_enabled=true
+layer_udp_shield_enabled=true
 layer_signature_enabled=true
 layer_halfopen_enabled=true
 layer_slowloris_enabled=true
@@ -48,6 +49,24 @@ lockdown_whitelist_only=false
 tcpamp_syn_limit_per_sec=1000 # Max SYN/s moi port bao ve (0 = khong gioi han)
 tcpamp_synack_global_pps=500  # Gioi han SYN-ACK toan cuc cho port ngau nhien (XDP)
 tcpamp_rst_global_pps=500     # Gioi han RST toan cuc chong RST flood (XDP)
+xdp_synproxy_enabled=true     # Loc dau van tay TCP SYN cong cu tan cong trong XDP
+xdp_geoip_enforce=true        # Day GeoIP LPM_TRIE xuong XDP (bao ve ca TCP & UDP)
+icmp_global_pps=50            # Gioi han ICMP Ping/s chong Smurf/ICMP flood (XDP)
+
+# ============================================================
+# UDP MULTI-LAYER SHIELD & REVERSE PROXY (XDP / Kernel / Go)
+# ============================================================
+udp_drop_fragments=true       # Chan IPv4/IPv6 Fragmentation Flood ngay tai XDP/raw
+udp_block_amplifiers=true     # Chan phan xa UDP Amplification (DNS/NTP/SSDP/Memcached/CLDAP...)
+udp_default_policy=ratelimit  # Chinh sach cong UDP chua khai bao: ratelimit | drop | pass
+udp_global_pps=5000           # Gioi han UDP toan cuc khi udp_default_policy=ratelimit
+udp_per_ip_pps=300            # Gioi han UDP PPS moi IP nguon (khong anh huong nguoi choi that)
+udp_per_ip_bps=2097152        # Gioi han bang thong UDP moi IP nguon (2 MB/s)
+udp_port_limits=              # Gioi han nong theo cong UDP, VD: 27015:5000,19132:3000,1900:0
+udp_min_payload_bytes=1       # Chan goi UDP 0-byte rac
+udp_max_payload_bytes=1472    # Chan goi UDP qua kich thuoc MTU
+udp_session_timeout_sec=30    # Thoi gian giu phien NAT UDP Proxy
+udp_cookie_challenge=false    # Thu thach stateless cookie cho giao thuc UDP tuy chinh
 
 # ============================================================
 # CONNECTION LIMITS (Per IP)
@@ -96,7 +115,7 @@ slowloris_min_bytes=100      # Min bytes required in timeout window
 # Distributed Attack & Subnet Detection
 subnet_block_threshold_24=3  # Block /24 subnet after N IPs blocked
 subnet_block_threshold_16=2  # Block /16 after N /24 subnets blocked
-cluster_detect_min_ips=10    # Cluster attack = N IPs in window
+cluster_detect_min_ips=60    # Cluster attack = N unique IPs in window (elevates Surge)
 cluster_detect_window_sec=5  # Cluster detection time window
 
 # Surge Protection

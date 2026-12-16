@@ -1,6 +1,7 @@
 package limiter
 
 import (
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -8,65 +9,180 @@ import (
 	"firewall/pkg/config"
 )
 
-// IPTracker maintains real-time statistics for a single IP address.
+const (
+	numLimiterShards   = 64
+	maxEntriesPerShard = 8192 // 524,288 tracked IPs hard cap to prevent OOM
+	windowBuckets      = 10   // 10 x 100ms = 1s sliding window, zero heap allocations
+	bucketNanos        = int64(100 * time.Millisecond)
+)
+
+// rateWindow is a pointer-free, O(1) 1-second sliding window counter (10 x 100ms buckets).
+type rateWindow struct {
+	lastSlot int64
+	slots    [windowBuckets]uint32
+	total    uint32
+}
+
+func (w *rateWindow) advance(nowSlot int64) {
+	if w.lastSlot == 0 {
+		w.lastSlot = nowSlot
+		return
+	}
+	diff := nowSlot - w.lastSlot
+	if diff <= 0 {
+		return
+	}
+	if diff >= windowBuckets {
+		w.slots = [windowBuckets]uint32{}
+		w.total = 0
+		w.lastSlot = nowSlot
+		return
+	}
+	for i := int64(1); i <= diff; i++ {
+		idx := (w.lastSlot + i) % windowBuckets
+		if idx < 0 {
+			idx += windowBuckets
+		}
+		w.total -= w.slots[idx]
+		w.slots[idx] = 0
+	}
+	w.lastSlot = nowSlot
+}
+
+func (w *rateWindow) count(now time.Time) int {
+	w.advance(now.UnixNano() / bucketNanos)
+	return int(w.total)
+}
+
+func (w *rateWindow) add(t time.Time) {
+	slot := t.UnixNano() / bucketNanos
+	if w.lastSlot == 0 {
+		w.lastSlot = slot
+	} else if slot > w.lastSlot {
+		w.advance(slot)
+	}
+	age := w.lastSlot - slot
+	if age >= 0 && age < windowBuckets {
+		idx := slot % windowBuckets
+		if idx < 0 {
+			idx += windowBuckets
+		}
+		w.slots[idx]++
+		w.total++
+	}
+}
+
+// IPTracker maintains real-time statistics for a single IP address (pointer-free).
 type IPTracker struct {
-	mu            sync.Mutex
-	ActiveConns   int
-	LastSeen      time.Time
+	ActiveConns   int32
+	LastSeenNano  int64
 	ConnWindow    rateWindow
 	MsgWindow     rateWindow
 	BytesThisSec  int64
-	LastByteReset time.Time
+	LastByteReset int64
 }
 
-// Limiter manages Layer 2 connection tracking and rate limits.
+type limiterShard struct {
+	mu       sync.Mutex
+	trackers map[netip.Addr]*IPTracker
+}
+
+// Limiter manages Layer 2 connection tracking and rate limits with 64-way sharding.
 type Limiter struct {
-	mu              sync.RWMutex
-	trackers        map[string]*IPTracker
+	shards          [numLimiterShards]limiterShard
 	globalActive    int64
 	globalWindow    rateWindow
 	windowMu        sync.Mutex
 	cleanupInterval time.Duration
+	stopCh          chan struct{}
 }
 
-// New creates a new Limiter.
+// New creates a new 64-sharded Limiter.
 func New() *Limiter {
 	l := &Limiter{
-		trackers:        make(map[string]*IPTracker),
 		cleanupInterval: 30 * time.Second,
+		stopCh:          make(chan struct{}),
 	}
-
+	for i := range l.shards {
+		l.shards[i].trackers = make(map[netip.Addr]*IPTracker, 64)
+	}
 	go l.cleanupLoop()
 	return l
 }
 
+// Stop terminates background cleanup.
+func (l *Limiter) Stop() {
+	select {
+	case <-l.stopCh:
+	default:
+		close(l.stopCh)
+	}
+}
+
+func shardIndex(addr netip.Addr) uint32 {
+	addr = addr.Unmap()
+	var h uint32 = 2166136261
+	if addr.Is4() {
+		b := addr.As4()
+		h = (h ^ uint32(b[0])) * 16777619
+		h = (h ^ uint32(b[1])) * 16777619
+		h = (h ^ uint32(b[2])) * 16777619
+		h = (h ^ uint32(b[3])) * 16777619
+		return h & (numLimiterShards - 1)
+	}
+	b := addr.As16()
+	for i := 0; i < 16; i += 4 {
+		v := uint32(b[i]) | uint32(b[i+1])<<8 | uint32(b[i+2])<<16 | uint32(b[i+3])<<24
+		h = (h ^ v) * 16777619
+	}
+	return h & (numLimiterShards - 1)
+}
+
 // CheckAndRecordConnection checks if a new connection from ipStr is allowed.
-// If allowed, increments active connection count and records timestamps.
 func (l *Limiter) CheckAndRecordConnection(ipStr string, isWhitelisted bool, cfg *config.Config) (bool, string) {
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return false, "Invalid client IP address"
+	}
+	return l.CheckAndRecordAddr(addr.Unmap(), isWhitelisted, cfg)
+}
+
+// CheckAndRecordAddr is the zero-allocation netip.Addr variant.
+func (l *Limiter) CheckAndRecordAddr(addr netip.Addr, isWhitelisted bool, cfg *config.Config) (bool, string) {
+	addr = addr.Unmap()
+	now := time.Now()
+
 	l.windowMu.Lock()
-	if l.GlobalActive() >= int64(cfg.MaxGlobalActive) {
+	if atomic.LoadInt64(&l.globalActive) >= int64(cfg.MaxGlobalActive) {
 		l.windowMu.Unlock()
 		return false, "Global active connection limit exceeded"
 	}
-	now := time.Now()
 	if l.globalWindow.count(now) >= cfg.MaxGlobalConnRate {
 		l.windowMu.Unlock()
 		return false, "Global connection rate limit exceeded"
 	}
 	l.globalWindow.add(now)
-	// Reserve a global slot before admitting another connection on a different IP.
 	atomic.AddInt64(&l.globalActive, 1)
 	l.windowMu.Unlock()
 
-	tracker := l.lockTracker(ipStr)
-	defer tracker.mu.Unlock()
-	now = time.Now()
-	tracker.LastSeen = now
+	shard := &l.shards[shardIndex(addr)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
-	maxConn := cfg.MaxConnPerExternalIP
+	tracker, ok := shard.trackers[addr]
+	if !ok {
+		if len(shard.trackers) >= maxEntriesPerShard {
+			evictIdleInShard(shard, now.UnixNano()-int64(time.Minute))
+		}
+		tracker = &IPTracker{}
+		shard.trackers[addr] = tracker
+	}
+	tracker.LastSeenNano = now.UnixNano()
+
+	maxConn := int32(cfg.MaxConnPerExternalIP)
 	maxRate := cfg.MaxConnRateExternal
 	if isWhitelisted {
-		maxConn = cfg.MaxConnPerIP
+		maxConn = int32(cfg.MaxConnPerIP)
 		maxRate = cfg.MaxConnRate
 	}
 
@@ -85,35 +201,51 @@ func (l *Limiter) CheckAndRecordConnection(ipStr string, isWhitelisted bool, cfg
 	return true, ""
 }
 
-// ReleaseConnection decrements active connection counts.
+// ReleaseConnection decrements active connection counts by IP string.
 func (l *Limiter) ReleaseConnection(ipStr string) {
-	l.mu.RLock()
-	tracker, ok := l.trackers[ipStr]
-	l.mu.RUnlock()
-
-	if ok {
-		tracker.mu.Lock()
-		if tracker.ActiveConns > 0 {
-			tracker.ActiveConns--
-			atomic.AddInt64(&l.globalActive, -1)
-		}
-		tracker.mu.Unlock()
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return
 	}
+	l.ReleaseAddr(addr.Unmap())
+}
+
+// ReleaseAddr decrements active connection counts by netip.Addr (zero-alloc).
+func (l *Limiter) ReleaseAddr(addr netip.Addr) {
+	addr = addr.Unmap()
+	shard := &l.shards[shardIndex(addr)]
+	shard.mu.Lock()
+	if tracker, ok := shard.trackers[addr]; ok && tracker.ActiveConns > 0 {
+		tracker.ActiveConns--
+		atomic.AddInt64(&l.globalActive, -1)
+	}
+	shard.mu.Unlock()
 }
 
 // CheckPacketRate checks packet & bandwidth rate limits during active data exchange.
 func (l *Limiter) CheckPacketRate(ipStr string, bytes int, isWhitelisted bool, cfg *config.Config) bool {
-	l.mu.RLock()
-	tracker, ok := l.trackers[ipStr]
-	l.mu.RUnlock()
+	addr, err := netip.ParseAddr(ipStr)
+	if err != nil {
+		return true
+	}
+	return l.CheckAddrPacketRate(addr.Unmap(), bytes, isWhitelisted, cfg)
+}
+
+// CheckAddrPacketRate is the zero-allocation netip.Addr packet/bandwidth rate checker.
+func (l *Limiter) CheckAddrPacketRate(addr netip.Addr, bytes int, isWhitelisted bool, cfg *config.Config) bool {
+	addr = addr.Unmap()
+	now := time.Now()
+	nowNano := now.UnixNano()
+
+	shard := &l.shards[shardIndex(addr)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	tracker, ok := shard.trackers[addr]
 	if !ok {
 		return true
 	}
-
-	tracker.mu.Lock()
-	defer tracker.mu.Unlock()
-
-	now := time.Now()
+	tracker.LastSeenNano = nowNano
 
 	maxMsgs := cfg.MaxMsgsPerSecExternal
 	if isWhitelisted {
@@ -125,59 +257,83 @@ func (l *Limiter) CheckPacketRate(ipStr string, bytes int, isWhitelisted bool, c
 	}
 	tracker.MsgWindow.add(now)
 
-	// Bandwidth check
-	if now.Sub(tracker.LastByteReset) >= time.Second {
+	if nowNano-tracker.LastByteReset >= int64(time.Second) {
 		tracker.BytesThisSec = 0
-		tracker.LastByteReset = now
+		tracker.LastByteReset = nowNano
 	}
 	tracker.BytesThisSec += int64(bytes)
-	if tracker.BytesThisSec > cfg.MaxBytesPerSec {
+	if cfg.MaxBytesPerSec > 0 && tracker.BytesThisSec > cfg.MaxBytesPerSec {
 		return false
 	}
-
 	return true
 }
 
-type rateWindow struct {
-	entries []time.Time
-	first   int
+// CheckAddrBandwidth checks only bandwidth limit (used in l4_fast splice mode where chunk reads != game packets).
+func (l *Limiter) CheckAddrBandwidth(addr netip.Addr, bytes int64, isWhitelisted bool, cfg *config.Config) bool {
+	if isWhitelisted || cfg.MaxBytesPerSec <= 0 {
+		return true
+	}
+	addr = addr.Unmap()
+	nowNano := time.Now().UnixNano()
+
+	shard := &l.shards[shardIndex(addr)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	tracker, ok := shard.trackers[addr]
+	if !ok {
+		return true
+	}
+	tracker.LastSeenNano = nowNano
+	if nowNano-tracker.LastByteReset >= int64(time.Second) {
+		tracker.BytesThisSec = 0
+		tracker.LastByteReset = nowNano
+	}
+	tracker.BytesThisSec += bytes
+	return tracker.BytesThisSec <= cfg.MaxBytesPerSec
 }
 
-func (w *rateWindow) count(now time.Time) int {
-	cutoff := now.Add(-time.Second)
-	for w.first < len(w.entries) && !w.entries[w.first].After(cutoff) {
-		w.first++
+// CheckAddrUDPRate enforces per-IP UDP packet & bandwidth limits inside the Go UDP proxy.
+func (l *Limiter) CheckAddrUDPRate(addr netip.Addr, bytes int, isWhitelisted bool, cfg *config.Config) bool {
+	if isWhitelisted {
+		return true
 	}
-	return len(w.entries) - w.first
-}
+	addr = addr.Unmap()
+	now := time.Now()
+	nowNano := now.UnixNano()
 
-func (w *rateWindow) add(now time.Time) {
-	if w.first == len(w.entries) || (len(w.entries) == cap(w.entries) && w.first >= len(w.entries)/2) {
-		w.entries = w.entries[:copy(w.entries, w.entries[w.first:])]
-		w.first = 0
-	}
-	w.entries = append(w.entries, now)
-}
+	shard := &l.shards[shardIndex(addr)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
-// lockTracker takes the per-IP lock before cleanup can remove that tracker.
-func (l *Limiter) lockTracker(ipStr string) *IPTracker {
-	l.mu.RLock()
-	tracker, ok := l.trackers[ipStr]
-	if ok {
-		tracker.mu.Lock()
-		l.mu.RUnlock()
-		return tracker
-	}
-	l.mu.RUnlock()
-
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if tracker, ok = l.trackers[ipStr]; !ok {
+	tracker, ok := shard.trackers[addr]
+	if !ok {
+		if len(shard.trackers) >= maxEntriesPerShard {
+			evictIdleInShard(shard, nowNano-int64(time.Minute))
+		}
 		tracker = &IPTracker{}
-		l.trackers[ipStr] = tracker
+		shard.trackers[addr] = tracker
 	}
-	tracker.mu.Lock()
-	return tracker
+	tracker.LastSeenNano = nowNano
+
+	maxPPS := cfg.UDPPerIPPPS
+	if maxPPS > 0 {
+		if tracker.MsgWindow.count(now) >= maxPPS {
+			return false
+		}
+		tracker.MsgWindow.add(now)
+	}
+	if cfg.UDPPerIPBPS > 0 {
+		if nowNano-tracker.LastByteReset >= int64(time.Second) {
+			tracker.BytesThisSec = 0
+			tracker.LastByteReset = nowNano
+		}
+		tracker.BytesThisSec += int64(bytes)
+		if tracker.BytesThisSec > cfg.UDPPerIPBPS {
+			return false
+		}
+	}
+	return true
 }
 
 // GlobalActive returns current total active connections.
@@ -185,35 +341,54 @@ func (l *Limiter) GlobalActive() int64 {
 	return atomic.LoadInt64(&l.globalActive)
 }
 
-// ActiveIPCount returns the number of tracked active IPs.
+// ActiveIPCount returns the number of tracked active IPs across all shards.
 func (l *Limiter) ActiveIPCount() int {
-	l.mu.RLock()
-	defer l.mu.RUnlock()
 	count := 0
-	for _, t := range l.trackers {
-		t.mu.Lock()
-		if t.ActiveConns > 0 {
-			count++
+	for i := range l.shards {
+		shard := &l.shards[i]
+		shard.mu.Lock()
+		for _, t := range shard.trackers {
+			if t.ActiveConns > 0 {
+				count++
+			}
 		}
-		t.mu.Unlock()
+		shard.mu.Unlock()
 	}
 	return count
 }
 
+func evictIdleInShard(shard *limiterShard, cutoffNano int64) {
+	evicted := 0
+	for ip, t := range shard.trackers {
+		if t.ActiveConns == 0 && t.LastSeenNano < cutoffNano {
+			delete(shard.trackers, ip)
+			evicted++
+			if evicted >= 64 {
+				return
+			}
+		}
+	}
+}
+
 func (l *Limiter) cleanupLoop() {
 	ticker := time.NewTicker(l.cleanupInterval)
-	for range ticker.C {
-		now := time.Now()
-		staleCutoff := now.Add(-5 * time.Minute)
-
-		l.mu.Lock()
-		for ip, t := range l.trackers {
-			t.mu.Lock()
-			if t.ActiveConns == 0 && t.LastSeen.Before(staleCutoff) {
-				delete(l.trackers, ip)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.stopCh:
+			return
+		case <-ticker.C:
+			staleCutoff := time.Now().Add(-5 * time.Minute).UnixNano()
+			for i := range l.shards {
+				shard := &l.shards[i]
+				shard.mu.Lock()
+				for ip, t := range shard.trackers {
+					if t.ActiveConns == 0 && t.LastSeenNano < staleCutoff {
+						delete(shard.trackers, ip)
+					}
+				}
+				shard.mu.Unlock()
 			}
-			t.mu.Unlock()
 		}
-		l.mu.Unlock()
 	}
 }

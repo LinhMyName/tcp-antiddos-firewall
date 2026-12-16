@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"sync"
@@ -24,7 +25,7 @@ import (
 	"firewall/pkg/surge"
 )
 
-// Engine is the core TCP reverse proxy and anti-DDoS mitigation engine.
+// Engine is the core TCP/UDP reverse proxy and anti-DDoS mitigation engine.
 type Engine struct {
 	cfgMgr     *config.Manager
 	acl        *acl.AccessControl
@@ -54,23 +55,37 @@ type Engine struct {
 }
 
 type kernelGeoPolicy struct {
-	enforce   bool
-	direction string
-	ports     []int
-	extra     []string
-	synced    bool
+	enforce    bool
+	xdpEnforce bool
+	direction  string
+	ports      []int
+	extra      []string
+	synced     bool
 }
 
 type kernelTCPAmpPolicy struct {
-	enabled      bool
-	ports        []int
-	synLimit     int
-	synAckGlobal int
-	rstGlobal    int
-	synced       bool
+	enabled            bool
+	udpEnabled         bool
+	udpDropFragments   bool
+	udpBlockAmplifiers bool
+	udpDefaultPolicy   string
+	udpGlobalPPS       int
+	udpPerIPPPS        int
+	udpPerIPBPS        int64
+	udpPortLimits      string
+	udpMinPayload      int
+	udpMaxPayload      int
+	xdpSynProxy        bool
+	icmpGlobalPPS      int
+	ports              []int
+	udpPorts           []int
+	synLimit           int
+	synAckGlobal       int
+	rstGlobal          int
+	synced             bool
 }
 
-// NewEngine constructs and wires all 9 defense layers together.
+// NewEngine constructs and wires all defense layers together.
 func NewEngine(cfgMgr *config.Manager) *Engine {
 	cfg := cfgMgr.Get()
 
@@ -81,19 +96,17 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 
 	behaviorMgr := behavior.New(
 		func(ip, reason string) {
-			if parsed := net.ParseIP(ip); parsed != nil && accessControl.IsWhitelisted(parsed) {
+			if addr, err := netip.ParseAddr(ip); err == nil && accessControl.IsAddrWhitelisted(addr) {
 				return
 			}
 			_ = accessControl.AddBlacklist(ip, reason)
 			statsCollector.RecordAttack(ip, "CRITICAL", "AUTO_BLACKLIST", reason)
 		},
 		func(ip string, level int) {
-			if parsed := net.ParseIP(ip); parsed != nil && accessControl.IsWhitelisted(parsed) {
+			if addr, err := netip.ParseAddr(ip); err == nil && accessControl.IsAddrWhitelisted(addr) {
 				return
 			}
-			if err := kernelBlocker.BlockIP(ip, fmt.Sprintf("Level %d repeated offender", level)); err != nil {
-				fmt.Printf("[KERNEL] Ban %s failed: %v\n", ip, err)
-			}
+			kernelBlocker.BlockIPAsync(ip, fmt.Sprintf("Level %d repeated offender", level))
 		},
 	)
 
@@ -103,7 +116,7 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 			return
 		}
 		_ = accessControl.AddBlacklist(cidr, reason)
-		_ = kernelBlocker.BlockIP(cidr, reason)
+		kernelBlocker.BlockIPAsync(cidr, reason)
 		fmt.Printf("[DISTRIBUTED] Subnet blocked: %s (%s)\n", cidr, reason)
 	})
 
@@ -128,7 +141,7 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 	return e
 }
 
-// SetExtraXDPTCPLimits registers optional CLI per-port XDP TCP SYN rate overrides and refreshes XDP/kernel TCP-Amp state.
+// SetExtraXDPTCPLimits registers optional CLI per-port XDP TCP SYN rate overrides and refreshes XDP/kernel state.
 func (e *Engine) SetExtraXDPTCPLimits(limits map[uint16]uint32) {
 	e.tcpAmpMu.Lock()
 	if len(limits) > 0 {
@@ -156,7 +169,7 @@ func (e *Engine) ProtectedTCPPorts() []int {
 	}
 	e.routesMu.RLock()
 	for _, r := range e.routes {
-		if r.Enabled && r.ListenPort > 0 && r.ListenPort <= 65535 {
+		if r.Enabled && !isUDPProtocol(r.Protocol) && r.ListenPort > 0 && r.ListenPort <= 65535 {
 			ports = append(ports, r.ListenPort)
 		}
 	}
@@ -165,7 +178,31 @@ func (e *Engine) ProtectedTCPPorts() []int {
 	return slices.Compact(ports)
 }
 
-// BuildXDPTCPConfig constructs the XDP TCP-Amp / reflection defense config for all active listening ports.
+// ProtectedUDPPorts returns the sorted, deduplicated list of listening UDP ports owned by this firewall.
+func (e *Engine) ProtectedUDPPorts() []int {
+	cfg := e.cfgMgr.Get()
+	ports := make([]int, 0, 8)
+	e.routesMu.RLock()
+	for _, r := range e.routes {
+		if r.Enabled && isUDPProtocol(r.Protocol) && r.ListenPort > 0 && r.ListenPort <= 65535 {
+			ports = append(ports, r.ListenPort)
+		}
+	}
+	e.routesMu.RUnlock()
+	if cfg.UDPPortLimits != "" {
+		if parsed, err := kernel.ParseXDPLimits(cfg.UDPPortLimits); err == nil {
+			for p, pps := range parsed {
+				if pps > 0 {
+					ports = append(ports, int(p))
+				}
+			}
+		}
+	}
+	slices.Sort(ports)
+	return slices.Compact(ports)
+}
+
+// BuildXDPTCPConfig constructs the unified XDP TCP-Amp, SYN Fingerprint, UDP Multi-Layer, and ICMP config.
 func (e *Engine) BuildXDPTCPConfig() kernel.XDPTCPConfig {
 	cfg := e.cfgMgr.Get()
 	e.tcpAmpMu.Lock()
@@ -175,13 +212,34 @@ func (e *Engine) BuildXDPTCPConfig() kernel.XDPTCPConfig {
 	}
 	e.tcpAmpMu.Unlock()
 
-	out := kernel.XDPTCPConfig{
-		Enabled:        cfg.LayerTCPAmpEnabled || len(extra) > 0,
-		DropInvalidTCP: cfg.LayerTCPAmpEnabled,
-		ProtectedPorts: make(map[uint16]uint32),
-		StrictSynPorts: extra,
-		SafePorts:      e.kernel.SafePortsUint16(),
+	perIPSyn := uint32(0)
+	if cfg.MaxConnRateExternal > 0 {
+		perIPSyn = uint32(max(25, cfg.MaxConnRateExternal*5))
 	}
+
+	out := kernel.XDPTCPConfig{
+		Enabled:              cfg.LayerTCPAmpEnabled || len(extra) > 0,
+		DropInvalidTCP:       cfg.LayerTCPAmpEnabled,
+		StrictSynFingerprint: cfg.LayerTCPAmpEnabled && cfg.XDPSynProxyEnabled,
+		PerIPSynPPS:          perIPSyn,
+		ProtectedPorts:       make(map[uint16]uint32),
+		StrictSynPorts:       extra,
+		SafePorts:            e.kernel.SafePortsUint16(),
+		UDP: kernel.XDPUDPConfig{
+			Enabled:         cfg.LayerUDPShieldEnabled,
+			DropFragments:   cfg.UDPDropFragments,
+			BlockAmplifiers: cfg.UDPBlockAmplifiers,
+			DefaultPolicy:   cfg.UDPDefaultPolicy,
+			GlobalPPS:       uint32(max(0, cfg.UDPGlobalPPS)),
+			PerIPPPS:        uint32(max(0, cfg.UDPPerIPPPS)),
+			PerIPBPS:        uint32(min(max(int64(0), cfg.UDPPerIPBPS), int64(4294967295))),
+			MinPayloadBytes: uint16(min(max(0, cfg.UDPMinPayloadBytes), 65535)),
+			MaxPayloadBytes: uint16(min(max(0, cfg.UDPMaxPayloadBytes), 65535)),
+			ICMPGlobalPPS:   uint32(max(0, cfg.ICMPGlobalPPS)),
+			PortPolicies:    make(map[uint16]kernel.XDPUDPPortPolicy),
+		},
+	}
+
 	safeSet := make(map[uint16]struct{}, len(out.SafePorts))
 	for _, sp := range out.SafePorts {
 		safeSet[sp] = struct{}{}
@@ -204,6 +262,43 @@ func (e *Engine) BuildXDPTCPConfig() kernel.XDPTCPConfig {
 			out.ProtectedPorts[uint16(port)] = synLimit
 		}
 	}
+
+	// Merge configured UDP port limits from config.txt + active UDP routes
+	if cfg.UDPPortLimits != "" {
+		if parsed, err := kernel.ParseXDPLimits(cfg.UDPPortLimits); err == nil {
+			for port, pps := range parsed {
+				if pps == 0 {
+					out.UDP.PortPolicies[port] = kernel.XDPUDPPortPolicy{DropAll: true}
+				} else {
+					out.UDP.PortPolicies[port] = kernel.XDPUDPPortPolicy{
+						PPS:       pps,
+						Protected: true,
+						PerIPPPS:  out.UDP.PerIPPPS,
+						PerIPBPS:  out.UDP.PerIPBPS,
+					}
+				}
+			}
+		}
+	}
+	e.routesMu.RLock()
+	for _, r := range e.routes {
+		if r.Enabled && isUDPProtocol(r.Protocol) && r.ListenPort > 0 && r.ListenPort <= 65535 {
+			p := uint16(r.ListenPort)
+			existing, ok := out.UDP.PortPolicies[p]
+			if !ok {
+				existing = kernel.XDPUDPPortPolicy{
+					Protected: true,
+					PerIPPPS:  out.UDP.PerIPPPS,
+					PerIPBPS:  out.UDP.PerIPBPS,
+				}
+			} else {
+				existing.Protected = true
+			}
+			out.UDP.PortPolicies[p] = existing
+		}
+	}
+	e.routesMu.RUnlock()
+
 	return out
 }
 
@@ -212,36 +307,83 @@ func (e *Engine) syncTCPAmp() {
 		return
 	}
 	cfg := e.cfgMgr.Get()
-	ports := e.ProtectedTCPPorts()
+	tcpPorts := e.ProtectedTCPPorts()
+	udpPorts := e.ProtectedUDPPorts()
 
 	e.tcpAmpMu.Lock()
 	policy := kernelTCPAmpPolicy{
-		enabled:      cfg.KernelBlockEnabled && cfg.LayerTCPAmpEnabled,
-		ports:        ports,
-		synLimit:     cfg.TCPAmpSynLimitPerSec,
-		synAckGlobal: cfg.TCPAmpSynAckGlobalPPS,
-		rstGlobal:    cfg.TCPAmpRstGlobalPPS,
+		enabled:            cfg.KernelBlockEnabled && cfg.LayerTCPAmpEnabled,
+		udpEnabled:         cfg.KernelBlockEnabled && cfg.LayerUDPShieldEnabled,
+		udpDropFragments:   cfg.UDPDropFragments,
+		udpBlockAmplifiers: cfg.UDPBlockAmplifiers,
+		udpDefaultPolicy:   cfg.UDPDefaultPolicy,
+		udpGlobalPPS:       cfg.UDPGlobalPPS,
+		udpPerIPPPS:        cfg.UDPPerIPPPS,
+		udpPerIPBPS:        cfg.UDPPerIPBPS,
+		udpPortLimits:      cfg.UDPPortLimits,
+		udpMinPayload:      cfg.UDPMinPayloadBytes,
+		udpMaxPayload:      cfg.UDPMaxPayloadBytes,
+		xdpSynProxy:        cfg.XDPSynProxyEnabled,
+		icmpGlobalPPS:      cfg.ICMPGlobalPPS,
+		ports:              tcpPorts,
+		udpPorts:           udpPorts,
+		synLimit:           cfg.TCPAmpSynLimitPerSec,
+		synAckGlobal:       cfg.TCPAmpSynAckGlobalPPS,
+		rstGlobal:          cfg.TCPAmpRstGlobalPPS,
 	}
 	prev := e.tcpAmpPolicy
 	changed := !prev.synced ||
 		prev.enabled != policy.enabled ||
+		prev.udpEnabled != policy.udpEnabled ||
+		prev.udpDropFragments != policy.udpDropFragments ||
+		prev.udpBlockAmplifiers != policy.udpBlockAmplifiers ||
+		prev.udpDefaultPolicy != policy.udpDefaultPolicy ||
+		prev.udpGlobalPPS != policy.udpGlobalPPS ||
+		prev.udpPerIPPPS != policy.udpPerIPPPS ||
+		prev.udpPerIPBPS != policy.udpPerIPBPS ||
+		prev.udpPortLimits != policy.udpPortLimits ||
+		prev.udpMinPayload != policy.udpMinPayload ||
+		prev.udpMaxPayload != policy.udpMaxPayload ||
+		prev.xdpSynProxy != policy.xdpSynProxy ||
+		prev.icmpGlobalPPS != policy.icmpGlobalPPS ||
 		prev.synLimit != policy.synLimit ||
 		prev.synAckGlobal != policy.synAckGlobal ||
 		prev.rstGlobal != policy.rstGlobal ||
-		!slices.Equal(prev.ports, policy.ports)
+		!slices.Equal(prev.ports, policy.ports) ||
+		!slices.Equal(prev.udpPorts, policy.udpPorts)
 	e.tcpAmpMu.Unlock()
 
 	if !changed {
 		return
 	}
 	synced := e.kernel.SyncTCPAmpKernelRules(policy.enabled, policy.ports, policy.synLimit)
+	_ = e.kernel.SyncUDPShieldKernelRules(
+		policy.udpEnabled,
+		policy.udpDropFragments,
+		policy.udpBlockAmplifiers,
+		policy.udpDefaultPolicy,
+		policy.udpPorts,
+		policy.udpPerIPPPS,
+	)
 	if err := e.kernel.SyncXDPTCP(e.BuildXDPTCPConfig()); err != nil {
-		fmt.Printf("[XDP-TCPAMP] Sync failed: %v\n", err)
+		fmt.Printf("[XDP-SHIELD] Sync failed: %v\n", err)
 	}
 	e.tcpAmpMu.Lock()
 	policy.synced = synced
 	e.tcpAmpPolicy = policy
 	e.tcpAmpMu.Unlock()
+}
+
+// SyncXDPPostAttach refreshes XDP whitelist & GeoIP maps immediately after XDP attaches at startup.
+func (e *Engine) SyncXDPPostAttach() {
+	if e.kernel == nil {
+		return
+	}
+	_ = e.kernel.SyncXDPWhitelist(e.acl.WhitelistEntries())
+	e.geoSyncMu.Lock()
+	e.geoPolicy.synced = false
+	e.geoSyncMu.Unlock()
+	e.syncGeoIP()
 }
 
 func (e *Engine) syncGeoIP() {
@@ -261,13 +403,22 @@ func (e *Engine) syncGeoIP() {
 		cfg.GeoIPBlockedCountries,
 		cfg.GeoIPDataDir,
 	)
+
+	wlEntries := e.acl.WhitelistEntries()
+	_ = e.kernel.SyncXDPWhitelist(wlEntries)
+
+	allPorts := append(e.ProtectedTCPPorts(), e.ProtectedUDPPorts()...)
+	slices.Sort(allPorts)
+	allPorts = slices.Compact(allPorts)
+
 	policy := kernelGeoPolicy{
-		enforce: cfg.KernelBlockEnabled && cfg.GeoIPEnabled && cfg.GeoIPKernelEnforce,
+		enforce:    cfg.KernelBlockEnabled && cfg.GeoIPEnabled && cfg.GeoIPKernelEnforce,
+		xdpEnforce: cfg.GeoIPEnabled && cfg.GeoIPKernelEnforce && cfg.XDPGeoIPEnforce,
 	}
-	if policy.enforce {
+	if policy.enforce || policy.xdpEnforce {
 		policy.direction = cfg.GeoIPDirection
-		policy.ports = e.ProtectedTCPPorts()
-		policy.extra = e.acl.WhitelistEntries()
+		policy.ports = allPorts
+		policy.extra = append([]string(nil), wlEntries...)
 		if cfg.BackendHost != "" {
 			if ip := net.ParseIP(cfg.BackendHost); ip != nil {
 				policy.extra = append(policy.extra, ip.String())
@@ -284,19 +435,23 @@ func (e *Engine) syncGeoIP() {
 		policy.extra = slices.Compact(policy.extra)
 	}
 	previous := e.geoPolicy
-	if !changed && previous.synced && previous.enforce == policy.enforce &&
+	if !changed && previous.synced && previous.enforce == policy.enforce && previous.xdpEnforce == policy.xdpEnforce &&
 		previous.direction == policy.direction && slices.Equal(previous.ports, policy.ports) && slices.Equal(previous.extra, policy.extra) {
 		return
 	}
-	var allowed []string
-	if policy.enforce {
+	var allowed, blocked []string
+	if policy.enforce || policy.xdpEnforce {
 		allowed = e.geoip.AllowedCIDRs()
+		blocked = e.geoip.BlockedCIDRs()
 	}
 	policy.synced = e.kernel.SyncGeoIPKernelRules(policy.enforce, policy.direction, policy.ports, allowed, policy.extra)
+	if err := e.kernel.SyncXDPGeoIP(policy.xdpEnforce && (policy.direction == "in" || policy.direction == "both" || policy.direction == ""), allowed, blocked, policy.extra); err != nil {
+		fmt.Printf("[XDP-GEOIP] Sync failed: %v\n", err)
+	}
 	e.geoPolicy = policy
 }
 
-// Start launches the TCP listener(s) and background loops.
+// Start launches the TCP & UDP listener(s) and background loops.
 func (e *Engine) Start() error {
 	raiseFileDescriptorLimit()
 	cfg := e.cfgMgr.Get()
@@ -326,13 +481,13 @@ func (e *Engine) Start() error {
 	}
 	primary.ListenHost = cfg.FirewallHost
 	primary.ListenPort = cfg.FirewallPort
-	primaryLn, err := e.bindRouteListener(primary)
+	primaryBinding, err := e.bindRouteEndpoint(primary)
 	if err != nil {
 		e.routesMu.Unlock()
 		return fmt.Errorf("bind() failed on %s: %w", cfg.FirewallAddress(), err)
 	}
 	e.running = true
-	e.activateRouteListener(primary, primaryLn)
+	e.activateRouteBinding(primary, primaryBinding)
 	for _, r := range e.routes {
 		if !r.IsPrimary && r.Enabled {
 			if err := e.startRouteListener(r); err != nil {
@@ -344,7 +499,6 @@ func (e *Engine) Start() error {
 
 	e.printBanner(cfg)
 
-	// Background loops
 	go e.telemetryLoop()
 	go e.statsLoop()
 	go e.reloadLoop()
@@ -399,7 +553,21 @@ func (e *Engine) Stop() {
 			e.listener = nil
 		}
 		e.routesMu.Unlock()
-		e.kernel.ClearAllAntiDDoSRules()
+		if e.acl != nil {
+			e.acl.Stop()
+		}
+		if e.limiter != nil {
+			e.limiter.Stop()
+		}
+		if e.behavior != nil {
+			e.behavior.Stop()
+		}
+		if e.detector != nil {
+			e.detector.Stop()
+		}
+		if e.kernel != nil {
+			e.kernel.ClearAllAntiDDoSRules()
+		}
 	})
 }
 
@@ -416,6 +584,23 @@ func (e *Engine) primaryRoute() *route {
 
 func (e *Engine) handleClient(clientConn net.Conn) {
 	e.handleClientForRoute(clientConn, e.primaryRoute())
+}
+
+func extractRemoteAddr(conn net.Conn) (netip.Addr, bool) {
+	if tc, ok := conn.RemoteAddr().(*net.TCPAddr); ok && tc.IP != nil {
+		if addr, ok := netip.AddrFromSlice(tc.IP); ok {
+			return addr.Unmap(), true
+		}
+	}
+	if conn.RemoteAddr() != nil {
+		host, _, err := net.SplitHostPort(conn.RemoteAddr().String())
+		if err == nil {
+			if addr, err := netip.ParseAddr(host); err == nil {
+				return addr.Unmap(), true
+			}
+		}
+	}
+	return netip.Addr{}, false
 }
 
 func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
@@ -444,61 +629,61 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 
 	cfg := e.cfgMgr.Get()
 
-	clientRemote := clientConn.RemoteAddr().String()
-	ipStr, _, err := net.SplitHostPort(clientRemote)
-	if err != nil {
+	clientAddr, ok := extractRemoteAddr(clientConn)
+	if !ok {
 		return
 	}
-	clientIP := net.ParseIP(ipStr)
-	if clientIP == nil {
-		return
+
+	var ipStrCache string
+	getIPStr := func() string {
+		if ipStrCache == "" {
+			ipStrCache = clientAddr.String()
+		}
+		return ipStrCache
 	}
 
 	recordDrop := func(level, sig, desc string) {
 		if route != nil {
 			atomic.AddInt64(&route.blockedConns, 1)
 		}
-		e.stats.RecordAttack(ipStr, level, sig, desc)
+		e.stats.RecordAttack(getIPStr(), level, sig, desc)
 	}
 
-	isWhitelisted := e.acl.IsWhitelisted(clientIP)
+	// Single-lock zero-alloc ACL lookup (Whitelist fast-path + Blacklist O(1)/Trie)
+	isWhitelisted, blacklisted, blReason := e.acl.CheckAddr(clientAddr)
 	if !isWhitelisted {
 		if cfg.LockdownWhitelistOnly {
 			recordDrop("HIGH", "LOCKDOWN_DROP", "Dropped by Whitelist-Only Lockdown Mode")
 			return
 		}
-		if blacklisted, reason := e.acl.IsBlacklisted(clientIP); blacklisted {
-			recordDrop("HIGH", "BLACKLISTED_IP", reason)
+		if blacklisted {
+			recordDrop("HIGH", "BLACKLISTED_IP", blReason)
 			return
 		}
-		if allowed, _, reason := e.geoip.CheckInbound(clientIP); !allowed {
+		if allowed, _, reason := e.geoip.CheckInboundAddr(clientAddr); !allowed {
 			recordDrop("HIGH", "GEOIP_BLOCK_IN", reason)
 			return
 		}
 	}
 
 	if !isWhitelisted && cfg.LayerSubnetEnabled {
-		if blocked, reason := e.detector.IsSubnetBlocked(ipStr); blocked {
+		if blocked, reason := e.detector.IsAddrSubnetBlocked(clientAddr); blocked {
 			recordDrop("HIGH", "SUBNET_BLOCKED", reason)
 			return
 		}
 
-		if e.detector.RecordNewConnectionForCluster(ipStr, cfg) {
-			if e.detector.IsUnderClusterAttack() {
-				recordDrop("HIGH", "CLUSTER_ATTACK", "Connection dropped during cluster surge")
-				return
-			}
+		// Cluster burst detection: elevate Surge adaptive throttling instead of blind 100% lockout.
+		if e.detector.RecordAddrForCluster(clientAddr, cfg) {
+			e.surge.EscalateElevated(cfg.SurgeCooldownSec)
 		}
 	}
 
 	if !isWhitelisted {
-		if blocked, remaining, reason := e.behavior.IsBlocked(ipStr); blocked {
+		if blocked, _, _ := e.behavior.IsAddrBlocked(clientAddr); blocked {
 			if route != nil {
 				atomic.AddInt64(&route.blockedConns, 1)
 			}
 			e.stats.IncBlocked()
-			_ = remaining
-			_ = reason
 			return
 		}
 	}
@@ -511,26 +696,24 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
-	allowed, limitReason := e.limiter.CheckAndRecordConnection(ipStr, isWhitelisted, cfg)
+	allowed, limitReason := e.limiter.CheckAndRecordAddr(clientAddr, isWhitelisted, cfg)
 	if !allowed {
 		recordDrop("MEDIUM", "RATE_LIMIT_EXCEEDED", limitReason)
 		if !isWhitelisted {
-			e.behavior.AddPenalty(ipStr, 35, limitReason, cfg)
+			e.behavior.AddAddrPenalty(clientAddr, 35, limitReason, cfg)
 			if cfg.LayerSubnetEnabled {
-				e.detector.RecordIPBlocked(ipStr, cfg)
+				e.detector.RecordAddrBlocked(clientAddr, cfg)
 			}
 		}
 		return
 	}
-	defer e.limiter.ReleaseConnection(ipStr)
+	defer e.limiter.ReleaseAddr(clientAddr)
 
 	if route != nil {
 		atomic.AddInt64(&route.activeConns, 1)
 		defer atomic.AddInt64(&route.activeConns, -1)
 	}
 
-	// Server-speaks-first pass-through mode: when a route is explicitly configured as RAW-TCP + l4_fast,
-	// do not block waiting for the client to transmit first (supports SSH/SMTP/MySQL/welcome-banner games).
 	rawPassThrough := routeConfig.Protocol == "RAW-TCP" && routeConfig.InspectionMode == "l4_fast"
 	var initialBufPtr *[2048]byte
 	var initialBuf []byte
@@ -546,14 +729,13 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 
 	if !rawPassThrough {
 		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-			if !e.halfopen.Acquire(ipStr, cfg) {
+			if !e.halfopen.AcquireAddr(clientAddr, cfg) {
 				recordDrop("HIGH", "HALFOPEN_FLOOD", "Max half-open connections reached")
-				e.behavior.AddPenalty(ipStr, 50, "Half-open flood", cfg)
+				e.behavior.AddAddrPenalty(clientAddr, 50, "Half-open flood", cfg)
 				return
 			}
 		}
 
-		// Wait for first data packet within halfopen_timeout_sec
 		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
 			_ = clientConn.SetReadDeadline(time.Now().Add(cfg.HalfOpenTimeoutSec))
 		} else {
@@ -567,14 +749,14 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		n, readErr = clientConn.Read(initialBuf)
 
 		if !isWhitelisted && cfg.LayerHalfOpenEnabled {
-			e.halfopen.Release(ipStr)
+			e.halfopen.ReleaseAddr(clientAddr)
 		}
 
 		if readErr != nil {
 			if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
 				if !isWhitelisted && cfg.LayerHalfOpenEnabled {
 					recordDrop("MEDIUM", "HALFOPEN_TIMEOUT", "Client failed to send initial payload in time")
-					e.behavior.AddPenalty(ipStr, 30, "Idle half-open connection", cfg)
+					e.behavior.AddAddrPenalty(clientAddr, 30, "Idle half-open connection", cfg)
 				}
 			}
 			return
@@ -590,19 +772,19 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 			inspectL7 = false
 		}
 		if !isWhitelisted && inspectL7 {
-			result := e.signatures.InspectFirstPacket(initialBuf[:n])
+			result := e.signatures.InspectFirstPacketWithProfile(initialBuf[:n], routeConfig.Protocol)
 			if result.Matched {
 				recordDrop(string(result.Threat), result.Signature, result.Description)
-				e.behavior.AddPenalty(ipStr, result.Penalty, result.Description, cfg)
+				e.behavior.AddAddrPenalty(clientAddr, result.Penalty, result.Description, cfg)
 				if cfg.LayerSubnetEnabled {
-					e.detector.RecordIPBlocked(ipStr, cfg)
+					e.detector.RecordAddrBlocked(clientAddr, cfg)
 				}
 
-				// Real-time auto-add to blacklist & kernel block
 				if result.Threat == signatures.ThreatCritical || result.Threat == signatures.ThreatHigh {
+					ipStr := getIPStr()
 					_ = e.acl.AddBlacklist(ipStr, fmt.Sprintf("%s (%s)", result.Signature, result.Description))
 					if cfg.KernelBlockEnabled {
-						_ = e.kernel.BlockIP(ipStr, result.Signature)
+						e.kernel.BlockIPAsync(ipStr, result.Signature)
 					}
 				}
 				return
@@ -610,11 +792,9 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
-	// Clear initial read deadline & optimize TCP for low game latency + dead peer reaping
 	_ = clientConn.SetReadDeadline(time.Time{})
 	tuneTCPConn(clientConn)
 
-	// Determine target Origin Server & Proxy Protocol for this route
 	backendHost := cfg.BackendHost
 	backendPort := cfg.BackendPort
 	proxyProto := cfg.ProxyProtocol
@@ -627,13 +807,13 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	}
 
 	startTime := time.Now()
-	if backendIP := net.ParseIP(backendHost); backendIP != nil {
-		if !e.acl.IsWhitelisted(backendIP) {
-			if allowed, _, reason := e.geoip.CheckOutbound(backendIP); !allowed {
+	if backendAddrParsed, err := netip.ParseAddr(backendHost); err == nil {
+		if !e.acl.IsAddrWhitelisted(backendAddrParsed) {
+			if allowed, _, reason := e.geoip.CheckOutboundAddr(backendAddrParsed); !allowed {
 				if route != nil {
 					atomic.AddInt64(&route.blockedConns, 1)
 				}
-				e.stats.RecordAttack(backendIP.String(), "HIGH", "GEOIP_BLOCK_OUT", reason)
+				e.stats.RecordAttack(backendAddrParsed.String(), "HIGH", "GEOIP_BLOCK_OUT", reason)
 				return
 			}
 		}
@@ -664,22 +844,23 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		route.statusMu.Unlock()
 	}
 
-	// Verify resolved remote IP if BackendHost was a domain name
 	if remoteTCP, ok := backendConn.RemoteAddr().(*net.TCPAddr); ok && remoteTCP.IP != nil {
-		if !e.acl.IsWhitelisted(remoteTCP.IP) {
-			if allowed, _, reason := e.geoip.CheckOutbound(remoteTCP.IP); !allowed {
-				if route != nil {
-					atomic.AddInt64(&route.blockedConns, 1)
+		if remoteAddr, ok := netip.AddrFromSlice(remoteTCP.IP); ok {
+			remoteAddr = remoteAddr.Unmap()
+			if !e.acl.IsAddrWhitelisted(remoteAddr) {
+				if allowed, _, reason := e.geoip.CheckOutboundAddr(remoteAddr); !allowed {
+					if route != nil {
+						atomic.AddInt64(&route.blockedConns, 1)
+					}
+					e.stats.RecordAttack(remoteAddr.String(), "HIGH", "GEOIP_BLOCK_OUT", reason)
+					return
 				}
-				e.stats.RecordAttack(remoteTCP.IP.String(), "HIGH", "GEOIP_BLOCK_OUT", reason)
-				return
 			}
 		}
 	}
 
 	tuneTCPConn(backendConn)
 
-	// PROXY Protocol Header injection + initial handshake payload in one writev when enabled
 	var proxyHeader []byte
 	if proxyProto != "" && proxyProto != "off" {
 		proxyHeader = BuildProxyHeader(proxyProto, clientConn, backendConn)
@@ -698,56 +879,73 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	if writeInitErr != nil {
 		return
 	}
-	// Passed all admission & L7 checks — close cleanly on session end instead of RST abort.
 	rejected = false
 
 	useZeroCopy := routeConfig.InspectionMode == "l4_fast"
+	slowlorisWin := time.Duration(0)
+	slowlorisMin := int64(0)
+	if !isWhitelisted && cfg.LayerSlowlorisEnabled && cfg.SlowlorisTimeoutSec > 0 && cfg.SlowlorisMinBytes > 0 && routeConfig.Protocol != "RAW-TCP" {
+		slowlorisWin = cfg.SlowlorisTimeoutSec
+		slowlorisMin = cfg.SlowlorisMinBytes
+	}
+
 	var ingressBytes int64
+	var slowlorisViolated atomic.Bool
 	var ingress sync.WaitGroup
 	ingress.Go(func() {
 		if useZeroCopy {
-			ingressBytes = relayFast(backendConn, clientConn, func(n int64) {
-				e.stats.AddTrafficIn(n, 1)
+			ingressBytes = relayFast(backendConn, clientConn, func(chunkBytes int64) bool {
+				e.stats.AddTrafficIn(chunkBytes, 1)
 				if route != nil {
-					atomic.AddInt64(&route.bytesIn, n)
+					atomic.AddInt64(&route.bytesIn, chunkBytes)
 				}
+				if !isWhitelisted && !e.limiter.CheckAddrBandwidth(clientAddr, chunkBytes, false, cfg) {
+					recordDrop("MEDIUM", "BANDWIDTH_FLOOD", "l4_fast bandwidth rate exceeded")
+					return false
+				}
+				return true
 			})
 			return
 		}
-		ingressBytes = relay(backendConn, clientConn, func(n int) bool {
-			e.stats.AddTrafficIn(int64(n), 1)
+		ingressBytes = relayWithPolicy(backendConn, clientConn, func(chunkBytes int) bool {
+			e.stats.AddTrafficIn(int64(chunkBytes), 1)
 			if route != nil {
-				atomic.AddInt64(&route.bytesIn, int64(n))
+				atomic.AddInt64(&route.bytesIn, int64(chunkBytes))
 			}
-			if isWhitelisted || e.limiter.CheckPacketRate(ipStr, n, false, cfg) {
+			if isWhitelisted || e.limiter.CheckAddrPacketRate(clientAddr, chunkBytes, false, cfg) {
 				return true
 			}
 			recordDrop("MEDIUM", "PACKET_FLOOD", "Packet/bandwidth rate exceeded")
 			return false
+		}, slowlorisWin, slowlorisMin, int64(n), func() {
+			slowlorisViolated.Store(true)
+			recordDrop("MEDIUM", "SLOWLORIS_STALL", "Client failed slowloris minimum throughput window")
+			e.behavior.AddAddrPenalty(clientAddr, 45, "Slowloris trickle/stall detected", cfg)
 		})
 	})
+
 	if useZeroCopy {
-		// l4_fast uses Linux kernel zero-copy splice(2) in both directions for peak Gbps throughput.
-		relayFast(clientConn, backendConn, func(n int64) {
-			e.stats.AddTrafficOut(n, 1)
+		relayFast(clientConn, backendConn, func(chunkBytes int64) bool {
+			e.stats.AddTrafficOut(chunkBytes, 1)
 			if route != nil {
-				atomic.AddInt64(&route.bytesOut, n)
-			}
-		})
-	} else {
-		// Standard/strict_game keeps per-read telemetry live every second for low-bandwidth game traffic.
-		relay(clientConn, backendConn, func(n int) bool {
-			e.stats.AddTrafficOut(int64(n), 1)
-			if route != nil {
-				atomic.AddInt64(&route.bytesOut, int64(n))
+				atomic.AddInt64(&route.bytesOut, chunkBytes)
 			}
 			return true
 		})
+	} else {
+		// Apply write deadline on client socket to thwart TCP Zero-Window Slow-Read attacks
+		relayWithPolicy(clientConn, backendConn, func(chunkBytes int) bool {
+			e.stats.AddTrafficOut(int64(chunkBytes), 1)
+			if route != nil {
+				atomic.AddInt64(&route.bytesOut, int64(chunkBytes))
+			}
+			return true
+		}, 0, 0, 0, nil)
 	}
 	ingress.Wait()
 
-	if !isWhitelisted && cfg.LayerSlowlorisEnabled {
-		e.behavior.RecordShortLivedConnection(ipStr, time.Since(startTime), int64(n)+ingressBytes, cfg)
+	if !isWhitelisted && cfg.LayerSlowlorisEnabled && !slowlorisViolated.Load() {
+		e.behavior.RecordAddrShortLived(clientAddr, time.Since(startTime), int64(n)+ingressBytes, cfg)
 	}
 }
 
@@ -756,17 +954,16 @@ var (
 	relayBuffers       = sync.Pool{New: func() any { return new([32 * 1024]byte) }}
 )
 
-// relayFast transfers TCP streams using io.CopyN, which invokes Linux kernel zero-copy splice(2)
-// via net.TCPConn.ReadFrom while still reporting live bandwidth counters.
-func relayFast(dst, src net.Conn, onBytes func(int64)) int64 {
+// relayFast transfers TCP streams using io.CopyN (Linux zero-copy splice(2)) with live telemetry & bandwidth cap.
+func relayFast(dst, src net.Conn, onBytes func(int64) bool) int64 {
 	var total int64
 	const chunk = 64 * 1024
 	for {
 		n, err := io.CopyN(dst, src, chunk)
 		if n > 0 {
 			total += n
-			if onBytes != nil {
-				onBytes(n)
+			if onBytes != nil && !onBytes(n) {
+				break
 			}
 		}
 		if errors.Is(err, io.EOF) {
@@ -785,17 +982,50 @@ func relayFast(dst, src net.Conn, onBytes func(int64)) int64 {
 }
 
 func relay(dst, src net.Conn, accept func(int) bool) int64 {
+	return relayWithPolicy(dst, src, accept, 0, 0, 0, nil)
+}
+
+func relayWithPolicy(
+	dst, src net.Conn,
+	accept func(int) bool,
+	slowWindow time.Duration,
+	slowMinBytes int64,
+	initialBytes int64,
+	onSlowloris func(),
+) int64 {
 	buf := relayBuffers.Get().(*[32 * 1024]byte)
 	defer relayBuffers.Put(buf)
+
 	var total int64
+	windowBytes := initialBytes
+	windowChecked := slowWindow <= 0 || slowMinBytes <= 0 || initialBytes >= slowMinBytes
+	var windowDeadline time.Time
+	if !windowChecked {
+		windowDeadline = time.Now().Add(slowWindow)
+	}
+
+	const writeTimeout = 15 * time.Second
+
 	for {
+		if !windowChecked {
+			_ = src.SetReadDeadline(windowDeadline)
+		}
 		n, err := src.Read(buf[:])
 		if n > 0 {
 			total += int64(n)
+			if !windowChecked {
+				windowBytes += int64(n)
+				if windowBytes >= slowMinBytes {
+					windowChecked = true
+					_ = src.SetReadDeadline(time.Time{})
+				}
+			}
 			if !accept(n) {
 				break
 			}
-			if written, writeErr := dst.Write(buf[:n]); writeErr != nil || written != n {
+			_ = dst.SetWriteDeadline(time.Now().Add(writeTimeout))
+			written, writeErr := dst.Write(buf[:n])
+			if writeErr != nil || written != n {
 				break
 			}
 		}
@@ -806,10 +1036,16 @@ func relay(dst, src net.Conn, accept func(int) bool) int64 {
 			break
 		}
 		if err != nil {
+			if !windowChecked {
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() && windowBytes < slowMinBytes {
+					if onSlowloris != nil {
+						onSlowloris()
+					}
+				}
+			}
 			break
 		}
 	}
-	// If failed direction, also unblock peer and release session.
 	_ = src.Close()
 	_ = dst.Close()
 	return total
@@ -817,19 +1053,21 @@ func relay(dst, src net.Conn, accept func(int) bool) int64 {
 
 // cidrOverlapsProtected returns true if the candidate ban CIDR contains any protected/whitelisted IP or subnet.
 func cidrOverlapsProtected(cidr string, entries []string) bool {
-	_, banNet, err := net.ParseCIDR(cidr)
+	banPrefix, err := netip.ParsePrefix(cidr)
 	if err != nil {
 		return false
 	}
+	banPrefix = banPrefix.Masked()
 	for _, entry := range entries {
-		if ip := net.ParseIP(entry); ip != nil {
-			if banNet.Contains(ip) {
+		if addr, err := netip.ParseAddr(entry); err == nil {
+			if banPrefix.Contains(addr.Unmap()) {
 				return true
 			}
 			continue
 		}
-		if wlIP, wlNet, err := net.ParseCIDR(entry); err == nil {
-			if banNet.Contains(wlIP) || wlNet.Contains(banNet.IP) {
+		if wlPrefix, err := netip.ParsePrefix(entry); err == nil {
+			wlPrefix = wlPrefix.Masked()
+			if banPrefix.Overlaps(wlPrefix) {
 				return true
 			}
 		}
@@ -906,7 +1144,6 @@ func (e *Engine) ApplyConfigMutation(fn func(*config.Config)) error {
 	e.cfgMgr.Update(fn)
 	cfg := e.cfgMgr.Get()
 
-	// Keep Primary Route #1 synced with config.txt (including live hot-rebind if FirewallHost/FirewallPort changed)
 	e.routesMu.Lock()
 	var bindErr error
 	for _, r := range e.routes {
@@ -921,13 +1158,13 @@ func (e *Engine) ApplyConfigMutation(fn func(*config.Config)) error {
 				r.Domain = cfg.WebPublicDomain
 			}
 			if bindChanged && (e.running || e.listener != nil) && r.Enabled {
-				replacement, err := e.bindRouteListener(r)
+				replacement, err := e.bindRouteEndpoint(r)
 				if err != nil {
 					r.Route = prevRoute
 					bindErr = err
 				} else {
 					e.stopRouteListener(r)
-					e.activateRouteListener(r, replacement)
+					e.activateRouteBinding(r, replacement)
 				}
 			}
 		}
@@ -948,51 +1185,32 @@ func (e *Engine) ApplyConfigMutation(fn func(*config.Config)) error {
 	return e.cfgMgr.Save()
 }
 
-// ConfigManager returns the underlying config manager.
 func (e *Engine) ConfigManager() *config.Manager { return e.cfgMgr }
-
-// Stats returns the telemetry collector.
-func (e *Engine) Stats() *stats.Collector { return e.stats }
-
-// ACL returns the whitelist/blacklist access controller.
-func (e *Engine) ACL() *acl.AccessControl { return e.acl }
-
-// GeoIP returns the GeoIP filter.
-func (e *Engine) GeoIP() *geoip.Filter { return e.geoip }
-
-// Kernel returns the OS kernel blocker.
-func (e *Engine) Kernel() *kernel.Blocker { return e.kernel }
-
-// ActiveConnections returns the current number of active TCP connections.
-func (e *Engine) ActiveConnections() int64 { return e.limiter.GlobalActive() }
-
-// BehaviorBlockedCount returns the number of temporarily blocked IPs in the behavior engine.
-func (e *Engine) BehaviorBlockedCount() int { return e.behavior.BlockedIPsCount() }
-
-// BlockedSubnetsCount returns the number of blocked /24 and /16 subnets.
-func (e *Engine) BlockedSubnetsCount() int { return e.detector.ActiveBlockedSubnetCount() }
-
-// SurgeMode returns the current surge defense mode ("NORMAL", "ELEVATED", "EMERGENCY").
-func (e *Engine) SurgeMode() string { return string(e.surge.CurrentMode()) }
+func (e *Engine) Stats() *stats.Collector        { return e.stats }
+func (e *Engine) ACL() *acl.AccessControl        { return e.acl }
+func (e *Engine) GeoIP() *geoip.Filter           { return e.geoip }
+func (e *Engine) Kernel() *kernel.Blocker        { return e.kernel }
+func (e *Engine) ActiveConnections() int64       { return e.limiter.GlobalActive() }
+func (e *Engine) BehaviorBlockedCount() int      { return e.behavior.BlockedIPsCount() }
+func (e *Engine) BlockedSubnetsCount() int       { return e.detector.ActiveBlockedSubnetCount() }
+func (e *Engine) SurgeMode() string              { return string(e.surge.CurrentMode()) }
 
 func (e *Engine) printBanner(cfg *config.Config) {
 	fmt.Println("============================================================")
-	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP FIREWALL v3.9.0")
-	fmt.Println("  XDP TCP-Amp Shield + 10-Layer Defense + GeoIP + Web Control Plane")
+	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP/UDP FIREWALL v4.0.0")
+	fmt.Println("  Lock-Free XDP + Multi-Layer UDP Shield + Netlink/WFP + Web Control")
 	fmt.Println("============================================================")
 	fmt.Printf("  Primary Endpoint: %s -> %s\n", cfg.FirewallAddress(), cfg.BackendAddress())
 	if cfg.WebEnabled {
 		fmt.Printf("  Web Dashboard:    http://%s (Cyber Control Plane)\n", cfg.WebAddress())
 	}
-	if e.kernel.HasAdminRights() {
-		fmt.Println("  Admin Rights:     YES (Kernel-level OS blocking ENABLED)")
-	} else {
-		fmt.Println("  Admin Rights:     NO (Kernel blocking disabled - socket level only)")
-	}
+	fmt.Printf("  Kernel Backend:   %s\n", e.kernel.BackendSummary())
 	fmt.Printf("  Defense Mode:     %s\n", e.surge.CurrentMode())
+	fmt.Printf("  UDP Shield:       enabled=%v policy=%s fragDrop=%v ampBlock=%v perIP=%d/s\n",
+		cfg.LayerUDPShieldEnabled, cfg.UDPDefaultPolicy, cfg.UDPDropFragments, cfg.UDPBlockAmplifiers, cfg.UDPPerIPPPS)
 	fmt.Printf("  GeoIP Filter:     %s\n", e.geoip.Summary())
 	fmt.Printf("  Proxy Protocol:   %s\n", cfg.ProxyProtocol)
 	fmt.Printf("  Protected Routes: %d active endpoint(s)\n", len(e.GetRoutes()))
 	fmt.Println("============================================================")
-	fmt.Println("[FIREWALL] Proxy engine listening for connections...")
+	fmt.Println("[FIREWALL] Proxy engine listening for TCP/UDP traffic...")
 }

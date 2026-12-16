@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -227,6 +228,109 @@ func (f *Filter) lookupLocked(ip net.IP) string {
 		}
 	}
 	return "INTL"
+}
+
+// CheckInboundAddr is the zero-allocation netip.Addr variant of CheckInbound.
+func (f *Filter) CheckInboundAddr(addr netip.Addr) (allowed bool, country string, reason string) {
+	addr = addr.Unmap()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	if !f.enabled || f.direction == "out" {
+		return true, "", ""
+	}
+	if isPrivateAddr(addr) {
+		return true, "LOCAL", ""
+	}
+	country = f.lookupAddrLocked(addr)
+	if f.blockedSet[country] {
+		return false, country, fmt.Sprintf("Inbound blocked from restricted country [%s]", country)
+	}
+	if len(f.allowedSet) > 0 && !f.allowedSet[country] {
+		return false, country, fmt.Sprintf("Inbound international IP blocked (Origin: %s, Allowed: %s)",
+			country, strings.Join(f.allowedCountries, ","))
+	}
+	return true, country, ""
+}
+
+// CheckOutboundAddr is the zero-allocation netip.Addr variant of CheckOutbound.
+func (f *Filter) CheckOutboundAddr(addr netip.Addr) (allowed bool, country string, reason string) {
+	addr = addr.Unmap()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	if !f.enabled || f.direction == "in" {
+		return true, "", ""
+	}
+	if isPrivateAddr(addr) {
+		return true, "LOCAL", ""
+	}
+	country = f.lookupAddrLocked(addr)
+	if f.blockedSet[country] {
+		return false, country, fmt.Sprintf("Outbound blocked to restricted country [%s]", country)
+	}
+	if len(f.allowedSet) > 0 && !f.allowedSet[country] {
+		return false, country, fmt.Sprintf("Outbound international IP blocked (Dest: %s, Allowed: %s)",
+			country, strings.Join(f.allowedCountries, ","))
+	}
+	return true, country, ""
+}
+
+func (f *Filter) lookupAddrLocked(addr netip.Addr) string {
+	if !addr.Is4() {
+		return "INTL"
+	}
+	b := addr.As4()
+	val := binary.BigEndian.Uint32(b[:])
+	idx := sort.Search(len(f.ranges), func(i int) bool {
+		return f.ranges[i].start > val
+	}) - 1
+	if idx >= 0 && idx < len(f.ranges) {
+		if val >= f.ranges[idx].start && val <= f.ranges[idx].end {
+			return f.ranges[idx].country
+		}
+	}
+	return "INTL"
+}
+
+func isPrivateAddr(addr netip.Addr) bool {
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowedCIDRCount returns the total count of allowed country CIDRs without allocating a slice copy.
+func (f *Filter) AllowedCIDRCount() int {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	total := 0
+	for _, cc := range f.allowedCountries {
+		total += len(f.countryCIDRs[cc])
+	}
+	return total
+}
+
+// BlockedCIDRs returns the combined list of CIDR blocks for explicitly blocked countries.
+func (f *Filter) BlockedCIDRs() []string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	var result []string
+	for _, cc := range f.blockedCountries {
+		if cidrs, ok := f.countryCIDRs[cc]; ok {
+			result = append(result, cidrs...)
+		}
+	}
+	return result
 }
 
 // AllowedCIDRs returns the combined list of CIDR blocks for all allowed countries.

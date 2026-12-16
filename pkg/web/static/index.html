@@ -425,8 +425,13 @@
                     <label for="routeProtocolInput">Giao thức</label>
                     <select id="routeProtocolInput">
                       <option value="TCP+SYN">TCP + SYN Shield</option>
-                      <option value="GAME-NRO">Game NRO (NoDelay)</option>
+                      <option value="GAME-NRO">Game NRO (NoDelay TCP)</option>
                       <option value="RAW-TCP">Raw TCP Stream</option>
+                      <option value="UDP-GAME">UDP Game Proxy (Batch + Per-IP)</option>
+                      <option value="UDP-RAKNET">UDP RakNet (Minecraft Bedrock / Rust)</option>
+                      <option value="UDP-A2S">UDP Source Engine (A2S Query Cache)</option>
+                      <option value="UDP-QUIC">UDP QUIC (RFC 9000 Initial Guard)</option>
+                      <option value="UDP">Raw UDP Reverse Proxy</option>
                     </select>
                   </div>
                   <div class="field">
@@ -511,6 +516,50 @@
                     </div>
                     <span class="toggle">
                       <input type="checkbox" data-cfg-toggle="layer_tcpamp_enabled" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+
+                  <label class="switch-item">
+                    <div class="switch-copy">
+                      <span class="switch-title">Khiên UDP Đa tầng &amp; Chống Phân mảnh (XDP / Kernel)</span>
+                      <span class="switch-sub">Chặn UDP Flood, UDP Amplification (DNS/NTP/Memcached/SSDP/CLDAP), gói phân mảnh IP &amp; Per-IP PPS/BPS</span>
+                    </div>
+                    <span class="toggle">
+                      <input type="checkbox" data-cfg-toggle="layer_udp_shield_enabled" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+
+                  <label class="switch-item">
+                    <div class="switch-copy">
+                      <span class="switch-title">Chặn IP Fragmentation Flood (IPv4 / IPv6)</span>
+                      <span class="switch-sub">Drop gói tin phân mảnh trước bộ ghép mảnh kernel ip_defrag</span>
+                    </div>
+                    <span class="toggle">
+                      <input type="checkbox" data-cfg-toggle="udp_drop_fragments" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+
+                  <label class="switch-item">
+                    <div class="switch-copy">
+                      <span class="switch-title">Chặn Phản xạ UDP Amplification (Source Port)</span>
+                      <span class="switch-sub">Chặn nguồn phản xạ Memcached, SSDP, CLDAP, CharGEN, SNMP, WSD, DNS/NTP nhắm cổng dịch vụ</span>
+                    </div>
+                    <span class="toggle">
+                      <input type="checkbox" data-cfg-toggle="udp_block_amplifiers" />
+                      <span class="toggle-track"></span>
+                    </span>
+                  </label>
+
+                  <label class="switch-item">
+                    <div class="switch-copy">
+                      <span class="switch-title">Lọc dấu vân tay TCP SYN Flood (XDP Strict SYN)</span>
+                      <span class="switch-sub">Loại bỏ gói SYN thô tạo từ công cụ tấn công (không có TCP Options + Window = 0)</span>
+                    </div>
+                    <span class="toggle">
+                      <input type="checkbox" data-cfg-toggle="xdp_synproxy_enabled" />
                       <span class="toggle-track"></span>
                     </span>
                   </label>
@@ -693,7 +742,7 @@
                   </div>
                 </div>
 
-                <div class="form-section-title">3. Ngưỡng chống TCP-Amp (XDP / Kernel)</div>
+                <div class="form-section-title">3. Ngưỡng chống TCP-Amp &amp; UDP Shield (XDP / Kernel)</div>
                 <div class="field-row-3">
                   <div class="field">
                     <label for="cfgTcpAmpSyn">Max SYN/s mỗi port</label>
@@ -706,6 +755,36 @@
                   <div class="field">
                     <label for="cfgTcpAmpRst">RST toàn cục/s</label>
                     <input type="number" id="cfgTcpAmpRst" class="mono" min="0" max="500000" />
+                  </div>
+                </div>
+
+                <div class="field-row-3">
+                  <div class="field">
+                    <label for="cfgUdpDefaultPolicy">Chính sách UDP mặc định</label>
+                    <select id="cfgUdpDefaultPolicy">
+                      <option value="ratelimit">Rate-Limit (An toàn VPS)</option>
+                      <option value="drop">Drop All (Khóa cứng TCP-only)</option>
+                      <option value="pass">Pass (Chỉ lọc cổng cấu hình)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="cfgUdpPerIpPps">Max UDP PPS / IP nguồn</label>
+                    <input type="number" id="cfgUdpPerIpPps" class="mono" min="0" max="100000" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgUdpGlobalPps">Max UDP toàn cục / s</label>
+                    <input type="number" id="cfgUdpGlobalPps" class="mono" min="0" max="1000000" />
+                  </div>
+                </div>
+
+                <div class="field-row-2">
+                  <div class="field">
+                    <label for="cfgUdpPortLimits">Giới hạn cổng UDP nóng (port:pps,...)</label>
+                    <input type="text" id="cfgUdpPortLimits" class="mono" placeholder="VD: 27015:5000,19132:3000,1900:0" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgIcmpGlobalPps">Giới hạn ICMP Ping/s (XDP)</label>
+                    <input type="number" id="cfgIcmpGlobalPps" class="mono" min="0" max="100000" />
                   </div>
                 </div>
 

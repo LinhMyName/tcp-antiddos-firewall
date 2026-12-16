@@ -7,15 +7,20 @@ import (
 	"time"
 )
 
+const (
+	maxRecentRing  = 200
+	maxHistoryRing = 180
+)
+
 // AttackEvent represents an attack detection or block event.
 type AttackEvent struct {
-	Timestamp   string `json:"timestamp"`
-	TimeUnix    int64  `json:"ts"`
-	IP          string `json:"ip"`
-	Level       string `json:"level"`
-	Signature   string `json:"signature"`
-	Details     string `json:"details"`
-	RouteName   string `json:"route_name,omitempty"`
+	Timestamp string `json:"timestamp"`
+	TimeUnix  int64  `json:"ts"`
+	IP        string `json:"ip"`
+	Level     string `json:"level"`
+	Signature string `json:"signature"`
+	Details   string `json:"details"`
+	RouteName string `json:"route_name,omitempty"`
 }
 
 // TrafficPoint represents a 1-second telemetry sample for the 180s oscilloscope chart.
@@ -50,7 +55,8 @@ type SnapshotData struct {
 	LayerCounts map[string]int64 `json:"layer_counts"`
 }
 
-// Collector records metrics, bandwidth time-series, and displays the periodic dashboard.
+// Collector records metrics, bandwidth time-series, and displays the periodic dashboard
+// using fixed-size ring buffers (zero slice shift leaks) and atomic counters.
 type Collector struct {
 	mu            sync.RWMutex
 	startTime     time.Time
@@ -74,36 +80,70 @@ type Collector struct {
 	peakMbpsIn float64
 	peakPPSIn  int64
 
-	recentAttacks  []AttackEvent
-	maxRecent      int
-	history        []TrafficPoint
-	maxHistory     int
-	layerCounts    map[string]int64
-	logSec         int64
-	logSecCount    int
-	logSuppressed  int64
+	// True fixed-capacity ring buffers
+	recentRing  [maxRecentRing]AttackEvent
+	recentHead  int
+	recentCount int
+
+	histRing  [maxHistoryRing]TrafficPoint
+	histHead  int
+	histCount int
+
+	layerCounts   map[string]int64
+	logSec        int64
+	logSecCount   int
+	logSuppressed int64
 }
 
 // New creates a metrics Collector and initializes the 180-second telemetry buffer.
 func New() *Collector {
 	now := time.Now()
-	hist := make([]TrafficPoint, 0, 180)
-	// Pre-fill 60s baseline so chart renders immediately on fresh start
+	c := &Collector{
+		startTime:   now,
+		layerCounts: make(map[string]int64, 32),
+	}
 	for i := 59; i >= 0; i-- {
 		t := now.Add(-time.Duration(i) * time.Second)
-		hist = append(hist, TrafficPoint{
+		c.pushHistoryLocked(TrafficPoint{
 			Time:     t.Format("15:04:05"),
 			TimeUnix: t.Unix(),
 		})
 	}
-	return &Collector{
-		startTime:     now,
-		recentAttacks: make([]AttackEvent, 0, 200),
-		maxRecent:     200,
-		history:       hist,
-		maxHistory:    180,
-		layerCounts:   make(map[string]int64),
+	return c
+}
+
+func (c *Collector) pushHistoryLocked(pt TrafficPoint) {
+	c.histRing[c.histHead] = pt
+	c.histHead = (c.histHead + 1) % maxHistoryRing
+	if c.histCount < maxHistoryRing {
+		c.histCount++
 	}
+}
+
+func (c *Collector) pushRecentLocked(ev AttackEvent) {
+	c.recentRing[c.recentHead] = ev
+	c.recentHead = (c.recentHead + 1) % maxRecentRing
+	if c.recentCount < maxRecentRing {
+		c.recentCount++
+	}
+}
+
+func (c *Collector) copyHistoryLocked() []TrafficPoint {
+	out := make([]TrafficPoint, c.histCount)
+	start := (c.histHead - c.histCount + maxHistoryRing) % maxHistoryRing
+	for i := 0; i < c.histCount; i++ {
+		out[i] = c.histRing[(start+i)%maxHistoryRing]
+	}
+	return out
+}
+
+func (c *Collector) copyRecentLocked() []AttackEvent {
+	out := make([]AttackEvent, c.recentCount)
+	start := (c.recentHead - c.recentCount + maxRecentRing) % maxRecentRing
+	for i := 0; i < c.recentCount; i++ {
+		out[i] = c.recentRing[(start+i)%maxRecentRing]
+	}
+	return out
 }
 
 // IncTotalConn increments total connection counter.
@@ -139,26 +179,11 @@ func (c *Collector) SampleTick(activeConns int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	rxB := curIn - c.lastBytesIn
-	if rxB < 0 {
-		rxB = 0
-	}
-	txB := curOut - c.lastBytesOut
-	if txB < 0 {
-		txB = 0
-	}
-	rxP := curPktsIn - c.lastPktsIn
-	if rxP < 0 {
-		rxP = 0
-	}
-	txP := curPktsOut - c.lastPktsOut
-	if txP < 0 {
-		txP = 0
-	}
-	drp := curBlocked - c.lastBlocked
-	if drp < 0 {
-		drp = 0
-	}
+	rxB := max(int64(0), curIn-c.lastBytesIn)
+	txB := max(int64(0), curOut-c.lastBytesOut)
+	rxP := max(int64(0), curPktsIn-c.lastPktsIn)
+	txP := max(int64(0), curPktsOut-c.lastPktsOut)
+	drp := max(int64(0), curBlocked-c.lastBlocked)
 
 	c.lastBytesIn = curIn
 	c.lastBytesOut = curOut
@@ -182,7 +207,7 @@ func (c *Collector) SampleTick(activeConns int64) {
 	}
 
 	now := time.Now()
-	pt := TrafficPoint{
+	c.pushHistoryLocked(TrafficPoint{
 		Time:        now.Format("15:04:05"),
 		TimeUnix:    now.Unix(),
 		MbpsIn:      mbpsIn,
@@ -191,39 +216,21 @@ func (c *Collector) SampleTick(activeConns int64) {
 		PPSOut:      txP,
 		Blocked:     drp,
 		ActiveConns: activeConns,
-	}
-	c.history = append(c.history, pt)
-	if len(c.history) > c.maxHistory {
-		c.history = c.history[len(c.history)-c.maxHistory:]
-	}
+	})
 }
 
-// RecordAttack logs an attack event to the recent ring buffer and console.
+// RecordAttack logs an attack event to the recent ring buffer and rate-limited console.
 func (c *Collector) RecordAttack(ip, threat, sig, reason string) {
 	c.IncBlocked()
 
 	now := time.Now()
-	event := AttackEvent{
-		Timestamp: now.Format("15:04:05"),
-		TimeUnix:  now.Unix(),
-		IP:        ip,
-		Level:     threat,
-		Signature: sig,
-		Details:   reason,
-	}
+	sec := now.Unix()
 
 	var shouldPrint bool
 	var suppressed int64
 
 	c.mu.Lock()
-	c.recentAttacks = append(c.recentAttacks, event)
-	if len(c.recentAttacks) > c.maxRecent {
-		c.recentAttacks = c.recentAttacks[1:]
-	}
 	c.layerCounts[sig]++
-	// Rate-limit console stdout logging to at most 20 lines/sec so high-concurrency
-	// attack floods never block worker goroutines on stdout I/O locks.
-	sec := now.Unix()
 	if sec != c.logSec {
 		suppressed = c.logSuppressed
 		c.logSec = sec
@@ -235,6 +242,17 @@ func (c *Collector) RecordAttack(ip, threat, sig, reason string) {
 		shouldPrint = true
 	} else {
 		c.logSuppressed++
+	}
+	// Under extreme floods (> 20 drops/sec), avoid formatting timestamps for every dropped packet
+	if shouldPrint || c.logSuppressed%32 == 1 {
+		c.pushRecentLocked(AttackEvent{
+			Timestamp: now.Format("15:04:05"),
+			TimeUnix:  sec,
+			IP:        ip,
+			Level:     threat,
+			Signature: sig,
+			Details:   reason,
+		})
 	}
 	c.mu.Unlock()
 
@@ -264,12 +282,6 @@ func (c *Collector) Snapshot() SnapshotData {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	hist := make([]TrafficPoint, len(c.history))
-	copy(hist, c.history)
-
-	evs := make([]AttackEvent, len(c.recentAttacks))
-	copy(evs, c.recentAttacks)
-
 	layers := make(map[string]int64, len(c.layerCounts))
 	for k, v := range c.layerCounts {
 		layers[k] = v
@@ -289,8 +301,8 @@ func (c *Collector) Snapshot() SnapshotData {
 		CurPPSOut:   c.curPPSOut,
 		PeakMbpsIn:  c.peakMbpsIn,
 		PeakPPSIn:   c.peakPPSIn,
-		History:     hist,
-		Events:      evs,
+		History:     c.copyHistoryLocked(),
+		Events:      c.copyRecentLocked(),
 		LayerCounts: layers,
 	}
 }
@@ -299,8 +311,9 @@ func (c *Collector) Snapshot() SnapshotData {
 func (c *Collector) ClearEvents() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	n := len(c.recentAttacks)
-	c.recentAttacks = make([]AttackEvent, 0, c.maxRecent)
+	n := c.recentCount
+	c.recentHead = 0
+	c.recentCount = 0
 	return n
 }
 
@@ -338,13 +351,12 @@ func (c *Collector) PrintDashboard(
 	fmt.Printf("  Admin Rights:    %s\n", adminStr)
 
 	c.mu.RLock()
-	if len(c.recentAttacks) > 0 {
+	if c.recentCount > 0 {
 		fmt.Println("  Recent Attacks:")
-		start := 0
-		if len(c.recentAttacks) > 3 {
-			start = len(c.recentAttacks) - 3
-		}
-		for _, a := range c.recentAttacks[start:] {
+		show := min(3, c.recentCount)
+		start := (c.recentHead - show + maxRecentRing) % maxRecentRing
+		for i := 0; i < show; i++ {
+			a := c.recentRing[(start+i)%maxRecentRing]
 			fmt.Printf("    * [%s] %s: %s (%s)\n", a.Timestamp, a.IP, a.Signature, a.Details)
 		}
 	}

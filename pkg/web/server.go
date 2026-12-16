@@ -1,7 +1,12 @@
 package web
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -10,6 +15,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"firewall/pkg/config"
@@ -20,44 +26,79 @@ import (
 //go:embed static/*
 var staticFS embed.FS
 
-// Server is the HTTP Control Plane & Hacker Observability Dashboard.
+const (
+	sessionCookieName = "fw_admin_session"
+	maxJSONBodyBytes  = 256 * 1024
+)
+
+type loginAttempt struct {
+	count   int
+	resetAt time.Time
+}
+
+// Server is the hardened HTTP Control Plane & Observability Dashboard.
 type Server struct {
-	engine  *proxy.Engine
-	httpSrv *http.Server
+	engine      *proxy.Engine
+	httpSrv     *http.Server
+	sessionKey  [32]byte
+	loginMu     sync.Mutex
+	loginLimits map[string]loginAttempt
 }
 
 // NewServer creates a new Web Control Plane server bound to the firewall engine.
 func NewServer(engine *proxy.Engine) *Server {
-	return &Server{
-		engine: engine,
+	s := &Server{
+		engine:      engine,
+		loginLimits: make(map[string]loginAttempt),
 	}
+	_, _ = rand.Read(s.sessionKey[:])
+	return s
 }
 
-// Start launches the HTTP server in the background.
-func (s *Server) Start(addr string) error {
+// Handler builds the full hardened HTTP handler chain (CORS + Body Limit + Auth + Routes).
+func (s *Server) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
-	// REST API routes
-	mux.HandleFunc("/api/overview", s.handleOverview)
-	mux.HandleFunc("/api/routes", s.handleRoutes)
-	mux.HandleFunc("/api/routes/ping", s.handleRoutePing)
+	// Public auth & lookup endpoints
+	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
+	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
+	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
 	mux.HandleFunc("/api/lookup", s.handleLookup)
-	mux.HandleFunc("/api/config", s.handleConfig)
-	mux.HandleFunc("/api/acl", s.handleACL)
-	mux.HandleFunc("/api/events/clear", s.handleClearEvents)
+
+	// Protected administrative REST API routes
+	mux.HandleFunc("/api/overview", s.requireAdmin(s.handleOverview))
+	mux.HandleFunc("/api/routes", s.requireAdmin(s.handleRoutes))
+	mux.HandleFunc("/api/routes/ping", s.requireAdmin(s.handleRoutePing))
+	mux.HandleFunc("/api/config", s.requireAdmin(s.handleConfig))
+	mux.HandleFunc("/api/acl", s.requireAdmin(s.handleACL))
+	mux.HandleFunc("/api/events/clear", s.requireAdmin(s.handleClearEvents))
 
 	// Embedded static Hacker UI
 	subFS, err := fs.Sub(staticFS, "static")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fileServer := http.FileServer(http.FS(subFS))
 	mux.Handle("/", fileServer)
 
+	return s.securityMiddleware(mux), nil
+}
+
+// Start launches the hardened HTTP server in the background.
+func (s *Server) Start(addr string) error {
+	handler, err := s.Handler()
+	if err != nil {
+		return err
+	}
+
 	s.httpSrv = &http.Server{
 		Addr:              addr,
-		Handler:           corsMiddleware(mux),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 * 1024,
 	}
 
 	go func() {
@@ -76,17 +117,179 @@ func (s *Server) Stop() {
 	}
 }
 
-func corsMiddleware(next http.Handler) http.Handler {
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		w.Header().Set("Referrer-Policy", "same-origin")
+
+		origin := r.Header.Get("Origin")
+		if origin != "" {
+			cfg := s.engine.ConfigManager().Get()
+			if isAllowedOrigin(origin, r.Host, cfg.WebPublicDomain) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Vary", "Origin")
+			}
+		}
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Admin-Key, Authorization")
+
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func isAllowedOrigin(origin, reqHost, publicDomain string) bool {
+	low := strings.ToLower(strings.TrimSpace(origin))
+	hostLow := strings.ToLower(strings.TrimSpace(reqHost))
+	if hostLow != "" && (low == "http://"+hostLow || low == "https://"+hostLow) {
+		return true
+	}
+	if dom := strings.ToLower(strings.TrimSpace(publicDomain)); dom != "" {
+		if strings.HasPrefix(low, "http://"+dom) || strings.HasPrefix(low, "https://"+dom) {
+			return true
+		}
+	}
+	return strings.HasPrefix(low, "http://localhost") || strings.HasPrefix(low, "http://127.0.0.1")
+}
+
+func (s *Server) computeSessionToken(pass string) string {
+	mac := hmac.New(sha256.New, s.sessionKey[:])
+	_, _ = mac.Write([]byte("fw-admin-v4:" + pass))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func (s *Server) isAuthenticated(r *http.Request) bool {
+	pass := strings.TrimSpace(s.engine.ConfigManager().Get().WebAdminPass)
+	if pass == "" {
+		return true
+	}
+
+	// 1. Check X-Admin-Key header
+	if key := strings.TrimSpace(r.Header.Get("X-Admin-Key")); key != "" {
+		if subtle.ConstantTimeCompare([]byte(key), []byte(pass)) == 1 {
+			return true
+		}
+	}
+
+	// 2. Check Authorization: Bearer <pass>
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		token := strings.TrimSpace(auth[7:])
+		if subtle.ConstantTimeCompare([]byte(token), []byte(pass)) == 1 {
+			return true
+		}
+	}
+
+	// 3. Check HttpOnly session cookie
+	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		expected := s.computeSessionToken(pass)
+		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(expected)) == 1 {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.isAuthenticated(r) {
+			writeJSON(w, http.StatusUnauthorized, map[string]interface{}{
+				"ok":            false,
+				"auth_required": true,
+				"error":         "Authentication required (provide X-Admin-Key or login via /api/auth/login)",
+			})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) checkLoginRateLimit(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	now := time.Now()
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	if len(s.loginLimits) > 1024 {
+		for k, v := range s.loginLimits {
+			if now.After(v.resetAt) {
+				delete(s.loginLimits, k)
+			}
+		}
+	}
+	entry := s.loginLimits[host]
+	if now.After(entry.resetAt) {
+		entry = loginAttempt{count: 0, resetAt: now.Add(time.Minute)}
+	}
+	if entry.count >= 10 {
+		return false
+	}
+	entry.count++
+	s.loginLimits[host] = entry
+	return true
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	pass := strings.TrimSpace(s.engine.ConfigManager().Get().WebAdminPass)
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"ok":            true,
+		"auth_enabled":  pass != "",
+		"authenticated": s.isAuthenticated(r),
+	})
+}
+
+func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"ok": false, "error": "Method not allowed"})
+		return
+	}
+	if !s.checkLoginRateLimit(r.RemoteAddr) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]interface{}{"ok": false, "error": "Too many login attempts; wait 60s"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "Invalid JSON body"})
+		return
+	}
+	pass := strings.TrimSpace(s.engine.ConfigManager().Get().WebAdminPass)
+	if pass != "" && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Password)), []byte(pass)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]interface{}{"ok": false, "error": "Sai mật khẩu quản trị (web_admin_pass)"})
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    s.computeSessionToken(pass),
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   86400,
+	})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true, "authenticated": true})
+}
+
+func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	writeJSON(w, http.StatusOK, map[string]interface{}{"ok": true})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
@@ -106,17 +309,18 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"timestamp": time.Now().Format("15:04:05"),
 		"system": map[string]interface{}{
-			"version":          "v3.9.3",
+			"version":          "v4.0.0",
 			"os":               runtime.GOOS,
 			"arch":             runtime.GOARCH,
 			"goroutines":       runtime.NumGoroutine(),
 			"uptime_sec":       snap.UptimeSec,
 			"defense_mode":     s.engine.SurgeMode(),
 			"has_admin_rights": s.engine.Kernel().HasAdminRights(),
+			"kernel_backend":   s.engine.Kernel().BackendSummary(),
 			"kernel_rules":     s.engine.Kernel().ActiveRuleCount(),
 			"xdp":              s.engine.Kernel().XDPStatus(),
 			"geoip_summary":    s.engine.GeoIP().Summary(),
-			"geoip_cidrs":      len(s.engine.GeoIP().AllowedCIDRs()),
+			"geoip_cidrs":      s.engine.GeoIP().AllowedCIDRCount(),
 		},
 		"metrics": map[string]interface{}{
 			"active_conns":     s.engine.ActiveConnections(),
@@ -153,9 +357,23 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"geoip_kernel_enforce":      cfg.GeoIPKernelEnforce,
 			"kernel_block_enabled":      cfg.KernelBlockEnabled,
 			"layer_tcpamp_enabled":      cfg.LayerTCPAmpEnabled,
+			"layer_udp_shield_enabled":  cfg.LayerUDPShieldEnabled,
 			"tcpamp_syn_limit_per_sec":  cfg.TCPAmpSynLimitPerSec,
 			"tcpamp_synack_global_pps":  cfg.TCPAmpSynAckGlobalPPS,
 			"tcpamp_rst_global_pps":     cfg.TCPAmpRstGlobalPPS,
+			"xdp_synproxy_enabled":      cfg.XDPSynProxyEnabled,
+			"xdp_geoip_enforce":         cfg.XDPGeoIPEnforce,
+			"icmp_global_pps":           cfg.ICMPGlobalPPS,
+			"udp_drop_fragments":        cfg.UDPDropFragments,
+			"udp_block_amplifiers":      cfg.UDPBlockAmplifiers,
+			"udp_default_policy":        cfg.UDPDefaultPolicy,
+			"udp_global_pps":            cfg.UDPGlobalPPS,
+			"udp_per_ip_pps":            cfg.UDPPerIPPPS,
+			"udp_per_ip_bps":            cfg.UDPPerIPBPS,
+			"udp_port_limits":           cfg.UDPPortLimits,
+			"udp_min_payload_bytes":     cfg.UDPMinPayloadBytes,
+			"udp_max_payload_bytes":     cfg.UDPMaxPayloadBytes,
+			"udp_cookie_challenge":      cfg.UDPCookieChallenge,
 			"layer_signature_enabled":   cfg.LayerSignatureEnabled,
 			"layer_halfopen_enabled":    cfg.LayerHalfOpenEnabled,
 			"layer_slowloris_enabled":   cfg.LayerSlowlorisEnabled,
@@ -339,6 +557,12 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if v, ok := req["udp_port_limits"].(string); ok && strings.TrimSpace(v) != "" {
+		if _, err := kernel.ParseXDPLimits(v); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": err.Error()})
+			return
+		}
+	}
 
 	err := s.engine.ApplyConfigMutation(func(c *config.Config) {
 		if v, ok := req["firewall_host"].(string); ok && strings.TrimSpace(v) != "" {
@@ -392,6 +616,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		if v, ok := req["layer_tcpamp_enabled"].(bool); ok {
 			c.LayerTCPAmpEnabled = v
 		}
+		if v, ok := req["layer_udp_shield_enabled"].(bool); ok {
+			c.LayerUDPShieldEnabled = v
+		}
 		if v, ok := toInt(req["tcpamp_syn_limit_per_sec"]); ok && v >= 0 {
 			c.TCPAmpSynLimitPerSec = v
 		}
@@ -400,6 +627,48 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := toInt(req["tcpamp_rst_global_pps"]); ok && v >= 0 {
 			c.TCPAmpRstGlobalPPS = v
+		}
+		if v, ok := req["xdp_synproxy_enabled"].(bool); ok {
+			c.XDPSynProxyEnabled = v
+		}
+		if v, ok := req["xdp_geoip_enforce"].(bool); ok {
+			c.XDPGeoIPEnforce = v
+		}
+		if v, ok := toInt(req["icmp_global_pps"]); ok && v >= 0 {
+			c.ICMPGlobalPPS = v
+		}
+		if v, ok := req["udp_drop_fragments"].(bool); ok {
+			c.UDPDropFragments = v
+		}
+		if v, ok := req["udp_block_amplifiers"].(bool); ok {
+			c.UDPBlockAmplifiers = v
+		}
+		if v, ok := req["udp_default_policy"].(string); ok {
+			p := strings.ToLower(strings.TrimSpace(v))
+			if p == "drop" || p == "ratelimit" || p == "pass" {
+				c.UDPDefaultPolicy = p
+			}
+		}
+		if v, ok := toInt(req["udp_global_pps"]); ok && v >= 0 {
+			c.UDPGlobalPPS = v
+		}
+		if v, ok := toInt(req["udp_per_ip_pps"]); ok && v >= 0 {
+			c.UDPPerIPPPS = v
+		}
+		if v, ok := toInt(req["udp_per_ip_bps"]); ok && v >= 0 {
+			c.UDPPerIPBPS = int64(v)
+		}
+		if v, ok := req["udp_port_limits"].(string); ok {
+			c.UDPPortLimits = strings.TrimSpace(v)
+		}
+		if v, ok := toInt(req["udp_min_payload_bytes"]); ok && v >= 0 {
+			c.UDPMinPayloadBytes = v
+		}
+		if v, ok := toInt(req["udp_max_payload_bytes"]); ok && v >= 0 {
+			c.UDPMaxPayloadBytes = v
+		}
+		if v, ok := req["udp_cookie_challenge"].(bool); ok {
+			c.UDPCookieChallenge = v
 		}
 		if v, ok := req["layer_signature_enabled"].(bool); ok {
 			c.LayerSignatureEnabled = v
@@ -458,9 +727,9 @@ func (s *Server) handleACL(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		var req struct {
-			List   string `json:"list"`   // "whitelist" or "blacklist"
-			Action string `json:"action"` // "add" or "remove"
-			Target string `json:"target"` // IP or CIDR
+			List   string `json:"list"`
+			Action string `json:"action"`
+			Target string `json:"target"`
 			Reason string `json:"reason"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -479,6 +748,9 @@ func (s *Server) handleACL(w http.ResponseWriter, r *http.Request) {
 				err = s.engine.ACL().RemoveWhitelist(target)
 			} else {
 				err = s.engine.ACL().AddWhitelist(target)
+			}
+			if err == nil {
+				_ = s.engine.Kernel().SyncXDPWhitelist(s.engine.ACL().WhitelistEntries())
 			}
 		} else if req.List == "blacklist" {
 			if req.Action == "remove" {
