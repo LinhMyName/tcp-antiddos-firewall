@@ -1,4 +1,4 @@
-# Anti-DDoS High-Performance Firewall v4.0.0
+# Anti-DDoS High-Performance Firewall v4.1.0
 # Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
@@ -111,6 +111,7 @@ halfopen_timeout_sec=3       # Half-open connection timeout (seconds)
 # Slowloris
 slowloris_timeout_sec=8      # Slow connection timeout
 slowloris_min_bytes=100      # Min bytes required in timeout window
+idle_timeout_sec=600         # Dong ket noi TCP khi ca 2 chieu im lang N giay (0 = tat)
 
 # Distributed Attack & Subnet Detection
 subnet_block_threshold_24=3  # Block /24 subnet after N IPs blocked

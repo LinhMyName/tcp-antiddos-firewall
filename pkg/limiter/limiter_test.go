@@ -98,3 +98,21 @@ func BenchmarkLimiterShardedPacketRate(b *testing.B) {
 		l.CheckAddrPacketRate(addr, 128, false, cfg)
 	}
 }
+
+// A single flooding IP that keeps getting rejected per-IP must not drain the global rate budget.
+func TestRejectedIPDoesNotConsumeGlobalBudget(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.MaxConnPerExternalIP = 1000
+	cfg.MaxConnRateExternal = 2
+	cfg.MaxGlobalConnRate = 5
+	cfg.MaxGlobalActive = 1000
+	l := New()
+	defer l.Stop()
+
+	for i := 0; i < 100; i++ {
+		l.CheckAndRecordConnection("198.51.100.1", false, cfg)
+	}
+	if ok, reason := l.CheckAndRecordConnection("198.51.100.2", false, cfg); !ok {
+		t.Fatalf("legit IP starved by attacker's rejected attempts: %s", reason)
+	}
+}

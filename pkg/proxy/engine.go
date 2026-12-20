@@ -889,6 +889,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		slowlorisMin = cfg.SlowlorisMinBytes
 	}
 
+	idle := newIdleGuard(cfg.IdleTimeoutSec)
 	var ingressBytes int64
 	var slowlorisViolated atomic.Bool
 	var ingress sync.WaitGroup
@@ -904,7 +905,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 					return false
 				}
 				return true
-			})
+			}, idle)
 			return
 		}
 		ingressBytes = relayWithPolicy(backendConn, clientConn, func(chunkBytes int) bool {
@@ -921,7 +922,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 			slowlorisViolated.Store(true)
 			recordDrop("MEDIUM", "SLOWLORIS_STALL", "Client failed slowloris minimum throughput window")
 			e.behavior.AddAddrPenalty(clientAddr, 45, "Slowloris trickle/stall detected", cfg)
-		})
+		}, idle)
 	})
 
 	if useZeroCopy {
@@ -931,7 +932,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 				atomic.AddInt64(&route.bytesOut, chunkBytes)
 			}
 			return true
-		})
+		}, idle)
 	} else {
 		// Apply write deadline on client socket to thwart TCP Zero-Window Slow-Read attacks
 		relayWithPolicy(clientConn, backendConn, func(chunkBytes int) bool {
@@ -940,7 +941,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 				atomic.AddInt64(&route.bytesOut, int64(chunkBytes))
 			}
 			return true
-		}, 0, 0, 0, nil)
+		}, 0, 0, 0, nil, idle)
 	}
 	ingress.Wait()
 
@@ -955,16 +956,23 @@ var (
 )
 
 // relayFast transfers TCP streams using io.CopyN (Linux zero-copy splice(2)) with live telemetry & bandwidth cap.
-func relayFast(dst, src net.Conn, onBytes func(int64) bool) int64 {
+func relayFast(dst, src net.Conn, onBytes func(int64) bool, idle *idleGuard) int64 {
 	var total int64
 	const chunk = 64 * 1024
 	for {
+		if idle != nil {
+			_ = src.SetReadDeadline(time.Now().Add(idle.timeout))
+		}
 		n, err := io.CopyN(dst, src, chunk)
 		if n > 0 {
 			total += n
+			idle.touch()
 			if onBytes != nil && !onBytes(n) {
 				break
 			}
+		}
+		if idle != nil && isTimeout(err) && idle.recentlyActive() {
+			continue
 		}
 		if errors.Is(err, io.EOF) {
 			if conn, ok := dst.(interface{ CloseWrite() error }); ok && conn.CloseWrite() == nil {
@@ -982,7 +990,37 @@ func relayFast(dst, src net.Conn, onBytes func(int64) bool) int64 {
 }
 
 func relay(dst, src net.Conn, accept func(int) bool) int64 {
-	return relayWithPolicy(dst, src, accept, 0, 0, 0, nil)
+	return relayWithPolicy(dst, src, accept, 0, 0, 0, nil, nil)
+}
+
+// idleGuard is shared by both relay directions: the connection is idle only when neither side moved data.
+type idleGuard struct {
+	timeout time.Duration
+	last    atomic.Int64
+}
+
+func newIdleGuard(timeout time.Duration) *idleGuard {
+	if timeout <= 0 {
+		return nil
+	}
+	g := &idleGuard{timeout: timeout}
+	g.touch()
+	return g
+}
+
+func (g *idleGuard) touch() {
+	if g != nil {
+		g.last.Store(time.Now().UnixNano())
+	}
+}
+
+func (g *idleGuard) recentlyActive() bool {
+	return time.Now().UnixNano()-g.last.Load() < int64(g.timeout)
+}
+
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func relayWithPolicy(
@@ -992,6 +1030,7 @@ func relayWithPolicy(
 	slowMinBytes int64,
 	initialBytes int64,
 	onSlowloris func(),
+	idle *idleGuard,
 ) int64 {
 	buf := relayBuffers.Get().(*[32 * 1024]byte)
 	defer relayBuffers.Put(buf)
@@ -1007,11 +1046,21 @@ func relayWithPolicy(
 	const writeTimeout = 15 * time.Second
 
 	for {
-		if !windowChecked {
-			_ = src.SetReadDeadline(windowDeadline)
+		if !windowChecked || idle != nil {
+			deadline := time.Time{}
+			if !windowChecked {
+				deadline = windowDeadline
+			}
+			if idle != nil {
+				if d := time.Now().Add(idle.timeout); deadline.IsZero() || d.Before(deadline) {
+					deadline = d
+				}
+			}
+			_ = src.SetReadDeadline(deadline)
 		}
 		n, err := src.Read(buf[:])
 		if n > 0 {
+			idle.touch()
 			total += int64(n)
 			if !windowChecked {
 				windowBytes += int64(n)
@@ -1032,6 +1081,12 @@ func relayWithPolicy(
 		if errors.Is(err, io.EOF) {
 			if conn, ok := dst.(interface{ CloseWrite() error }); ok && conn.CloseWrite() == nil {
 				return total
+			}
+			break
+		}
+		if idle != nil && isTimeout(err) && (windowChecked || time.Now().Before(windowDeadline)) {
+			if idle.recentlyActive() {
+				continue // this side is quiet but the other direction is still moving data
 			}
 			break
 		}
@@ -1197,7 +1252,7 @@ func (e *Engine) SurgeMode() string              { return string(e.surge.Current
 
 func (e *Engine) printBanner(cfg *config.Config) {
 	fmt.Println("============================================================")
-	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP/UDP FIREWALL v4.0.0")
+	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP/UDP FIREWALL v4.1.0")
 	fmt.Println("  Lock-Free XDP + Multi-Layer UDP Shield + Netlink/WFP + Web Control")
 	fmt.Println("============================================================")
 	fmt.Printf("  Primary Endpoint: %s -> %s\n", cfg.FirewallAddress(), cfg.BackendAddress())

@@ -1,10 +1,10 @@
-# High-Performance Anti-DDoS TCP/UDP Proxy Firewall (v4.0.0)
+# High-Performance Anti-DDoS TCP/UDP Proxy Firewall (v4.1.0)
 
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue?style=flat)](https://github.com/LinhMyName/tcp-antiddos-firewall)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Defense](https://img.shields.io/badge/Defense-Lock--Free%20XDP%20%2B%20UDP%20Shield%20%2B%2011%20Layers-red.svg)](README.md)
-[![Release](https://img.shields.io/badge/Release-v4.0.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
+[![Release](https://img.shields.io/badge/Release-v4.1.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
 
 Hệ thống **Tường Lửa Anti-DDoS kiêm Reverse Proxy TCP/UDP** hiệu năng cao (Lock-Free XDP/eBPF + Pure-Go Netlink `nftables` + Multi-Layer UDP Shield + Cyber Web Control Plane), chuyên dụng đặt trên VPS trung gian để gánh tải tấn công DDoS, lọc sạch traffic độc hại và giấu kín IP Server gốc (Game Server TCP/UDP, dịch vụ web/API, ứng dụng mạng).
 
@@ -52,6 +52,18 @@ Hỗ trợ chạy native đa nền tảng trên **Linux VPS** (Ubuntu, Debian, C
 ```
 
 ---
+
+## Cập Nhật v4.1.0 — Audit Logic & Vá Lỗ Hổng Chống DDoS
+
+Bản vá sau khi rà soát toàn bộ logic L4/L7 và đối chiếu khuyến nghị cộng đồng (RFC 9018 DNS Cookies, thiết kế UDP "SYN-cookie" cho game server, `proxy_timeout` của NGINX):
+
+- **Sửa lỗi công bằng của Limiter (L4 TCP):** Trước đây quota *toàn cục* (`max_global_conn_rate`) bị trừ **trước** khi kiểm tra giới hạn per-IP. Một IP flood dù bị từ chối liên tục vẫn "đốt" hết quota toàn cục → người chơi thật bị chặn oan (`Global connection rate limit exceeded`). Nay per-IP được kiểm tra trước, chỉ kết nối hợp lệ mới tiêu quota toàn cục.
+- **UDP Cookie chống giả mạo IP dùng HMAC-SHA256:** Cookie cũ dùng FNV-1a 32-bit với secret ghép đầu — kẻ tấn công chỉ cần 1 cookie hợp lệ của chính mình là có thể brute-force trạng thái 32-bit offline rồi **giả mạo cookie cho mọi IP spoof**. Nay thay bằng HMAC-SHA256 (secret 256-bit) theo khuyến nghị keyed-PRF của RFC 9018.
+- **Giới hạn session UDP theo IP:** Mỗi session UDP chiếm 1 goroutine + 1 socket tới origin nhưng trước đây không có giới hạn per-IP → 1 máy đổi source port liên tục có thể lấp đầy bảng NAT. Nay session UDP dùng chung bộ giới hạn với TCP: `max_conn_per_external_ip` (đồng thời), `max_conn_rate_external` (tạo mới/giây) và giới hạn toàn cục. IP vượt ngưỡng bị ghi log `UDP_SESSION_LIMIT` và cộng điểm phạt hành vi. *(Quán net/NAT chung IP nên thêm IP vào `whitelist.txt` hoặc tăng `max_conn_per_external_ip`.)*
+- **Idle Timeout cho TCP proxy (`idle_timeout_sec`, mặc định 600s, `0` = tắt):** Chặn kiểu tấn công botnet mở kết nối rồi "treo" im lặng để chiếm hết `max_global_active`. Kết nối chỉ bị đóng khi **cả hai chiều** đều im lặng quá thời gian — tải file/stream 1 chiều không bị ngắt nhầm. Áp dụng cho cả chế độ `strict` lẫn `l4_fast` (splice).
+- Thêm test hồi quy cho cả 4 bản vá (`go test ./...`).
+
+> Ghi chú: chương trình XDP/eBPF (`pkg/kernel/bpf/xdp.c`) được rà soát và giữ nguyên — các map trạng thái per-IP đã là `LRU_HASH` nên không bị bypass khi spoof đầy bảng.
 
 ## 2. Điểm Mới Nổi Bật Trong Phiên Bản v4.0.0
 

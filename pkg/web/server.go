@@ -309,7 +309,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"timestamp": time.Now().Format("15:04:05"),
 		"system": map[string]interface{}{
-			"version":          "v4.0.0",
+			"version":          "v4.1.0",
 			"os":               runtime.GOOS,
 			"arch":             runtime.GOARCH,
 			"goroutines":       runtime.NumGoroutine(),

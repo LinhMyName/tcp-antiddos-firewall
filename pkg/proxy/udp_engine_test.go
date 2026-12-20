@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -217,8 +218,91 @@ func TestSlowlorisWindowEnforcement(t *testing.T) {
 	var tripped atomic.Bool
 	relayWithPolicy(output, input, func(int) bool { return true }, 180*time.Millisecond, 100, 0, func() {
 		tripped.Store(true)
-	})
+	}, nil)
 	if !tripped.Load() {
 		t.Fatalf("expected Slowloris enforcement callback to fire on stalled trickle connection")
+	}
+}
+
+func TestUDPSessionPerIPCapAndRelease(t *testing.T) {
+	origin, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	tmpDir := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmpDir, "config.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgMgr.Update(func(c *config.Config) {
+		c.KernelBlockEnabled = false
+		c.WebEnabled = false
+		c.WhitelistFile = filepath.Join(tmpDir, "w.txt")
+		c.BlacklistFile = filepath.Join(tmpDir, "b.txt")
+		c.MaxConnPerExternalIP = 2
+		c.MaxConnRateExternal = 100
+	})
+	e := NewEngine(cfgMgr)
+	defer e.Stop()
+	r := &route{Route: Route{Enabled: true, OriginIP: "127.0.0.1", OriginPort: origin.LocalAddr().(*net.UDPAddr).Port}}
+	s := newUDPRouteServer(e, r, nil)
+	defer s.stop()
+	cfg := cfgMgr.Get()
+
+	var sessions []*udpSession
+	for port := uint16(40000); port < 40002; port++ {
+		sess, err := s.createSession(nil, netip.AddrPortFrom(netip.MustParseAddr("203.0.113.7"), port), r.Route, cfg, false)
+		if err != nil {
+			t.Fatalf("session %d should be allowed: %v", port, err)
+		}
+		sessions = append(sessions, sess)
+	}
+	if _, err := s.createSession(nil, netip.MustParseAddrPort("203.0.113.7:40002"), r.Route, cfg, false); err == nil {
+		t.Fatal("3rd concurrent session from same IP should be rejected")
+	}
+	s.removeSession(sessions[0])
+	s.removeSession(sessions[0]) // double remove must not double-release the slot
+	if _, err := s.createSession(nil, netip.MustParseAddrPort("203.0.113.7:40003"), r.Route, cfg, false); err != nil {
+		t.Fatalf("slot should be free after session removal: %v", err)
+	}
+	if _, err := s.createSession(nil, netip.MustParseAddrPort("203.0.113.7:40004"), r.Route, cfg, false); err == nil {
+		t.Fatal("cap must still hold after a double remove")
+	}
+}
+
+func TestIdleTimeoutClosesOnlyWhenBothSidesSilent(t *testing.T) {
+	// Fully silent: relay must give up after ~timeout.
+	src, peer := net.Pipe()
+	dst, sink := net.Pipe()
+	defer peer.Close()
+	defer sink.Close()
+	start := time.Now()
+	relayWithPolicy(dst, src, func(int) bool { return true }, 0, 0, 0, nil, newIdleGuard(150*time.Millisecond))
+	if el := time.Since(start); el > 2*time.Second {
+		t.Fatalf("silent connection not closed by idle timeout (took %v)", el)
+	}
+
+	// This side silent, other direction active: must stay open while activity continues.
+	src2, peer2 := net.Pipe()
+	dst2, sink2 := net.Pipe()
+	defer peer2.Close()
+	defer sink2.Close()
+	g := newIdleGuard(150 * time.Millisecond)
+	stop := time.After(500 * time.Millisecond)
+	go func() {
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(40 * time.Millisecond):
+				g.touch()
+			}
+		}
+	}()
+	start = time.Now()
+	relayWithPolicy(dst2, src2, func(int) bool { return true }, 0, 0, 0, nil, g)
+	if el := time.Since(start); el < 500*time.Millisecond {
+		t.Fatalf("connection closed after %v although the other direction was active", el)
 	}
 }

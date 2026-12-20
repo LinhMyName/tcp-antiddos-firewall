@@ -2,10 +2,11 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
-	"hash/fnv"
 	"net"
 	"net/netip"
 	"runtime"
@@ -45,6 +46,7 @@ type udpSession struct {
 	originConn *net.UDPConn
 	lastSeen   atomic.Int64
 	closed     atomic.Bool
+	limited    bool // holds a per-IP limiter slot that must be released exactly once
 }
 
 type udpSessionShard struct {
@@ -62,7 +64,7 @@ type udpRouteServer struct {
 
 	shards        [udpSessionShards]udpSessionShard
 	sessionCount  atomic.Int64
-	cookieSecret  [16]byte
+	cookieSecret  [32]byte
 	a2sMu         sync.RWMutex
 	a2sCachedResp []byte
 	a2sCachedAt   time.Time
@@ -108,8 +110,10 @@ func (s *udpRouteServer) stop() {
 			sh := &s.shards[i]
 			sh.mu.Lock()
 			for k, sess := range sh.sessions {
-				sess.closed.Store(true)
-				_ = sess.originConn.Close()
+				if sess.closed.CompareAndSwap(false, true) {
+					_ = sess.originConn.Close()
+					s.releaseSlot(sess)
+				}
 				delete(sh.sessions, k)
 			}
 			sh.mu.Unlock()
@@ -188,16 +192,19 @@ func (s *udpRouteServer) serveStandard(conn *net.UDPConn) {
 	}
 }
 
+// computeCookie is a keyed PRF (HMAC-SHA256, per RFC 9018 guidance) over client IP:port and time window.
+// The old FNV-1a prefix hash leaked a 32-bit internal state: one observed cookie let an attacker
+// brute-force it offline and forge cookies for any spoofed source.
 func (s *udpRouteServer) computeCookie(ap netip.AddrPort, window int64) uint32 {
-	h := fnv.New32a()
-	_, _ = h.Write(s.cookieSecret[:])
-	b := ap.Addr().Unmap().AsSlice()
-	_, _ = h.Write(b)
-	var meta [10]byte
-	binary.BigEndian.PutUint16(meta[0:2], ap.Port())
-	binary.BigEndian.PutUint64(meta[2:10], uint64(window))
-	_, _ = h.Write(meta[:])
-	return h.Sum32()
+	var msg [26]byte
+	ip := ap.Addr().Unmap().As16()
+	copy(msg[0:16], ip[:])
+	binary.BigEndian.PutUint16(msg[16:18], ap.Port())
+	binary.BigEndian.PutUint64(msg[18:26], uint64(window))
+	m := hmac.New(sha256.New, s.cookieSecret[:])
+	_, _ = m.Write(msg[:])
+	var sum [sha256.Size]byte
+	return binary.BigEndian.Uint32(m.Sum(sum[:0]))
 }
 
 func (s *udpRouteServer) verifyCookie(ap netip.AddrPort, payload []byte) bool {
@@ -352,7 +359,7 @@ func (s *udpRouteServer) handleDatagram(listenConn *net.UDPConn, clientAP netip.
 		}
 
 		var err error
-		sess, err = s.createSession(listenConn, clientAP, routeCfg, cfg)
+		sess, err = s.createSession(listenConn, clientAP, routeCfg, cfg, isWhitelisted)
 		if err != nil {
 			return
 		}
@@ -390,7 +397,7 @@ func (s *udpRouteServer) getSession(ap netip.AddrPort) *udpSession {
 	return sess
 }
 
-func (s *udpRouteServer) createSession(listenConn *net.UDPConn, clientAP netip.AddrPort, routeCfg Route, cfg *config.Config) (*udpSession, error) {
+func (s *udpRouteServer) createSession(listenConn *net.UDPConn, clientAP netip.AddrPort, routeCfg Route, cfg *config.Config, isWhitelisted bool) (*udpSession, error) {
 	backendHost := routeCfg.OriginIP
 	backendPort := routeCfg.OriginPort
 	if routeCfg.IsPrimary {
@@ -408,20 +415,30 @@ func (s *udpRouteServer) createSession(listenConn *net.UDPConn, clientAP netip.A
 		}
 	}
 
+	// Per-IP concurrent session cap + new-session rate + global caps, shared with TCP limits:
+	// stops one host (or source-port rotation) from exhausting goroutines/sockets of the NAT table.
+	clientAddr := clientAP.Addr().Unmap()
+	if ok, reason := s.engine.limiter.CheckAndRecordAddr(clientAddr, isWhitelisted, cfg); !ok {
+		atomic.AddInt64(&s.route.blockedConns, 1)
+		s.engine.stats.RecordAttack(clientAddr.String(), "MEDIUM", "UDP_SESSION_LIMIT", reason)
+		if !isWhitelisted {
+			s.engine.behavior.AddAddrPenalty(clientAddr, 20, reason, cfg)
+		}
+		return nil, fmt.Errorf("udp session limit: %s", reason)
+	}
+	sess := &udpSession{clientAddr: clientAP, listenConn: listenConn, limited: true}
+
 	originAddr, err := net.ResolveUDPAddr("udp", net.JoinHostPort(backendHost, strconv.Itoa(backendPort)))
 	if err != nil {
+		s.releaseSlot(sess)
 		return nil, err
 	}
 	originConn, err := net.DialUDP("udp", nil, originAddr)
 	if err != nil {
+		s.releaseSlot(sess)
 		return nil, err
 	}
-
-	sess := &udpSession{
-		clientAddr: clientAP,
-		listenConn: listenConn,
-		originConn: originConn,
-	}
+	sess.originConn = originConn
 	sess.lastSeen.Store(time.Now().UnixNano())
 
 	sh := &s.shards[udpShardIdx(clientAP)]
@@ -429,6 +446,7 @@ func (s *udpRouteServer) createSession(listenConn *net.UDPConn, clientAP netip.A
 	if existing, ok := sh.sessions[clientAP]; ok {
 		sh.mu.Unlock()
 		_ = originConn.Close()
+		s.releaseSlot(sess)
 		return existing, nil
 	}
 	sh.sessions[clientAP] = sess
@@ -473,6 +491,7 @@ func (s *udpRouteServer) removeSession(sess *udpSession) {
 		return
 	}
 	_ = sess.originConn.Close()
+	s.releaseSlot(sess)
 	sh := &s.shards[udpShardIdx(sess.clientAddr)]
 	sh.mu.Lock()
 	if cur, ok := sh.sessions[sess.clientAddr]; ok && cur == sess {
@@ -505,6 +524,7 @@ func (s *udpRouteServer) reapLoop() {
 					if sess.lastSeen.Load() < cutoff {
 						if sess.closed.CompareAndSwap(false, true) {
 							_ = sess.originConn.Close()
+							s.releaseSlot(sess)
 							delete(sh.sessions, k)
 							s.sessionCount.Add(-1)
 							atomic.AddInt64(&s.route.activeConns, -1)
@@ -514,5 +534,12 @@ func (s *udpRouteServer) reapLoop() {
 				sh.mu.Unlock()
 			}
 		}
+	}
+}
+
+func (s *udpRouteServer) releaseSlot(sess *udpSession) {
+	if sess.limited {
+		sess.limited = false
+		s.engine.limiter.ReleaseAddr(sess.clientAddr.Addr().Unmap())
 	}
 }

@@ -93,6 +93,8 @@ type Config struct {
 	// Slowloris defense
 	SlowlorisTimeoutSec time.Duration
 	SlowlorisMinBytes   int64
+	// IdleTimeoutSec closes a proxied TCP connection after both directions are silent this long (0 = off).
+	IdleTimeoutSec time.Duration
 
 	// Distributed & Subnet detection
 	SubnetBlockThreshold24 int
@@ -128,7 +130,7 @@ type Config struct {
 	BlacklistFile string
 }
 
-// DefaultConfig returns hardened defaults for v4.0.0.
+// DefaultConfig returns hardened defaults for v4.1.0.
 func DefaultConfig() *Config {
 	return &Config{
 		FirewallHost:           "0.0.0.0",
@@ -186,6 +188,7 @@ func DefaultConfig() *Config {
 		HalfOpenTimeoutSec:     3 * time.Second,
 		SlowlorisTimeoutSec:    8 * time.Second,
 		SlowlorisMinBytes:      100,
+		IdleTimeoutSec:         600 * time.Second,
 		SubnetBlockThreshold24: 3,
 		SubnetBlockThreshold16: 2,
 		ClusterDetectMinIPs:    60,
@@ -502,6 +505,10 @@ func (m *Manager) Load() error {
 			if s, err := strconv.Atoi(val); err == nil {
 				newCfg.SlowlorisTimeoutSec = time.Duration(s) * time.Second
 			}
+		case "idle_timeout_sec":
+			if s, err := strconv.Atoi(val); err == nil && s >= 0 {
+				newCfg.IdleTimeoutSec = time.Duration(s) * time.Second
+			}
 		case "slowloris_min_bytes":
 			if n, err := strconv.ParseInt(val, 10, 64); err == nil {
 				newCfg.SlowlorisMinBytes = n
@@ -615,7 +622,7 @@ func (m *Manager) Save() error {
 	allowed := strings.Join(cfg.GeoIPAllowedCountries, ",")
 	blocked := strings.Join(cfg.GeoIPBlockedCountries, ",")
 
-	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v4.0.0
+	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v4.1.0
 # Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
@@ -713,6 +720,7 @@ max_global_halfopen=%d
 halfopen_timeout_sec=%d
 slowloris_timeout_sec=%d
 slowloris_min_bytes=%d
+idle_timeout_sec=%d
 subnet_block_threshold_24=%d
 subnet_block_threshold_16=%d
 cluster_detect_min_ips=%d
@@ -799,6 +807,7 @@ stats_interval_sec=%d
 		int(cfg.HalfOpenTimeoutSec.Seconds()),
 		int(cfg.SlowlorisTimeoutSec.Seconds()),
 		cfg.SlowlorisMinBytes,
+		int(cfg.IdleTimeoutSec.Seconds()),
 		cfg.SubnetBlockThreshold24,
 		cfg.SubnetBlockThreshold16,
 		cfg.ClusterDetectMinIPs,

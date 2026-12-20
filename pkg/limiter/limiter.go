@@ -152,19 +152,8 @@ func (l *Limiter) CheckAndRecordAddr(addr netip.Addr, isWhitelisted bool, cfg *c
 	addr = addr.Unmap()
 	now := time.Now()
 
-	l.windowMu.Lock()
-	if atomic.LoadInt64(&l.globalActive) >= int64(cfg.MaxGlobalActive) {
-		l.windowMu.Unlock()
-		return false, "Global active connection limit exceeded"
-	}
-	if l.globalWindow.count(now) >= cfg.MaxGlobalConnRate {
-		l.windowMu.Unlock()
-		return false, "Global connection rate limit exceeded"
-	}
-	l.globalWindow.add(now)
-	atomic.AddInt64(&l.globalActive, 1)
-	l.windowMu.Unlock()
-
+	// Per-IP limits are checked BEFORE the global budget is consumed, so one flooding IP
+	// that keeps getting rejected cannot burn the global rate window and starve everyone else.
 	shard := &l.shards[shardIndex(addr)]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
@@ -187,14 +176,27 @@ func (l *Limiter) CheckAndRecordAddr(addr netip.Addr, isWhitelisted bool, cfg *c
 	}
 
 	if tracker.ActiveConns >= maxConn {
-		atomic.AddInt64(&l.globalActive, -1)
 		return false, "Max concurrent connections exceeded for IP"
 	}
 
 	if tracker.ConnWindow.count(now) >= maxRate {
-		atomic.AddInt64(&l.globalActive, -1)
 		return false, "Connection rate limit exceeded for IP"
 	}
+
+	// Lock order is always shard -> windowMu (no other path takes them in reverse).
+	l.windowMu.Lock()
+	if atomic.LoadInt64(&l.globalActive) >= int64(cfg.MaxGlobalActive) {
+		l.windowMu.Unlock()
+		return false, "Global active connection limit exceeded"
+	}
+	if l.globalWindow.count(now) >= cfg.MaxGlobalConnRate {
+		l.windowMu.Unlock()
+		return false, "Global connection rate limit exceeded"
+	}
+	l.globalWindow.add(now)
+	atomic.AddInt64(&l.globalActive, 1)
+	l.windowMu.Unlock()
+
 	tracker.ConnWindow.add(now)
 	tracker.ActiveConns++
 
