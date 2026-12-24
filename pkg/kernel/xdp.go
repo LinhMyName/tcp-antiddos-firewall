@@ -119,6 +119,13 @@ type XDPStatus struct {
 	CounterError        string `json:"counter_error,omitempty"`
 }
 
+// TotalDropped sums every XDP drop counter.
+func (s XDPStatus) TotalDropped() uint64 {
+	return s.Banned + s.InvalidUDP + s.UDPRateLimited + s.InvalidTCP + s.TCPSynAckDropped +
+		s.TCPSynRateLimited + s.TCPRstRateLimited + s.IPFragmentDropped + s.UDPAmpDropped +
+		s.UDPPerIPDropped + s.UDPDefaultDropped + s.GeoIPDropped + s.ICMPRateLimited + s.SynFingerprintDrops
+}
+
 func (b *Blocker) XDPStatus() XDPStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()

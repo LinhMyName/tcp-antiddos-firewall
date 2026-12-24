@@ -16,6 +16,17 @@ import (
 	"time"
 )
 
+// zoneSources serve per-country IPv4 CIDR lists; %s is the lower-case ISO country code.
+var zoneSources = []string{
+	"https://www.ipdeny.com/ipblocks/data/countries/%s.zone",
+	"https://raw.githubusercontent.com/ipverse/rir-ip/master/country/%s/ipv4-aggregated.txt",
+}
+
+// embeddedVNDate marks an exported copy of the embedded list as old, so the first refresh replaces it.
+var embeddedVNDate = time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+
+const maxZoneBytes = 8 << 20
+
 type ipRange struct {
 	start   uint32
 	end     uint32
@@ -399,31 +410,17 @@ func loadOrFetchCountryCIDRs(cc string, dataDir string) ([]string, error) {
 		if ccUpper == "VN" {
 			cidrs := parseCIDRString(EmbeddedVNCIDRs)
 			_ = os.WriteFile(localFile, []byte(strings.TrimSpace(EmbeddedVNCIDRs)+"\n"), 0644)
+			_ = os.Chtimes(localFile, embeddedVNDate, embeddedVNDate)
 			return cidrs, nil
 		}
 
 		// Attempt to download from public CIDR registries
-		urls := []string{
-			fmt.Sprintf("https://www.ipdeny.com/ipblocks/data/countries/%s.zone", ccLower),
-			fmt.Sprintf("https://raw.githubusercontent.com/herrbischoff/country-ip-blocks/master/ipv4/%s.cidr", ccLower),
-		}
-
-		client := &http.Client{Timeout: 8 * time.Second}
-		for _, url := range urls {
-			resp, err := client.Get(url)
-			if err != nil {
-				continue
+		if cidrs, err := downloadZone(ccLower, 0); err == nil {
+			if err := writeZone(localFile, cidrs); err != nil {
+				fmt.Printf("[GEOIP] Cannot save %s: %v\n", localFile, err)
 			}
-			body, readErr := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			if resp.StatusCode == http.StatusOK && readErr == nil {
-				cidrs := parseCIDRString(string(body))
-				if len(cidrs) > 0 {
-					_ = os.WriteFile(localFile, body, 0644)
-					fmt.Printf("[GEOIP] Downloaded %d CIDR blocks for country [%s] -> %s\n", len(cidrs), ccUpper, localFile)
-					return cidrs, nil
-				}
-			}
+			fmt.Printf("[GEOIP] Downloaded %d CIDR blocks for country [%s] -> %s\n", len(cidrs), ccUpper, localFile)
+			return cidrs, nil
 		}
 	}
 
@@ -562,4 +559,106 @@ func normalizeCountryList(list []string) []string {
 		}
 	}
 	return out
+}
+
+func addressCount(cidrs []string) uint64 {
+	var total uint64
+	for _, c := range cidrs {
+		if start, end, ok := cidrToUint32Range(c); ok {
+			total += uint64(end-start) + 1
+		}
+	}
+	return total
+}
+
+// downloadZone fetches a country list from the first source returning a plausible one: no absurdly large
+// block, and at least half of the addresses currently in use (a truncated list would lock out real users).
+func downloadZone(ccLower string, currentAddrs uint64) ([]string, error) {
+	client := &http.Client{Timeout: 8 * time.Second}
+	err := fmt.Errorf("no source available")
+	for _, src := range zoneSources {
+		resp, getErr := client.Get(fmt.Sprintf(src, ccLower))
+		if getErr != nil {
+			err = getErr
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxZoneBytes+1))
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || readErr != nil || len(body) > maxZoneBytes {
+			err = fmt.Errorf("HTTP %d or unreadable response", resp.StatusCode)
+			continue
+		}
+		cidrs := parseCIDRString(string(body))
+		if n := addressCount(cidrs); n == 0 || n < currentAddrs/2 {
+			err = fmt.Errorf("rejected list with %d addresses (currently %d)", n, currentAddrs)
+			continue
+		}
+		oversized := false
+		for _, c := range cidrs {
+			if p, perr := netip.ParsePrefix(c); perr != nil || p.Bits() < 5 {
+				oversized = true
+				break
+			}
+		}
+		if oversized {
+			err = fmt.Errorf("rejected list containing an implausibly large block")
+			continue
+		}
+		return cidrs, nil
+	}
+	return nil, err
+}
+
+// writeZone replaces a zone file atomically and keeps the previous one as .bak.
+func writeZone(path string, cidrs []string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(strings.Join(cidrs, "\n")+"\n"), 0644); err != nil {
+		return err
+	}
+	if _, err := os.Stat(path); err == nil {
+		if err := os.Rename(path, path+".bak"); err != nil {
+			return err
+		}
+	}
+	return os.Rename(tmp, path)
+}
+
+// RefreshStale re-downloads zone files that are missing or older than maxAge for every country in use.
+// On failure the current list stays active. The caller must run SyncConfig afterwards if any were updated.
+func (f *Filter) RefreshStale(maxAge time.Duration) []string {
+	f.mu.RLock()
+	enabled, dataDir := f.enabled, f.dataDir
+	countries := append(append([]string(nil), f.allowedCountries...), f.blockedCountries...)
+	current := make(map[string]uint64, len(countries))
+	for _, cc := range countries {
+		current[cc] = addressCount(f.countryCIDRs[cc])
+	}
+	f.mu.RUnlock()
+	if !enabled || dataDir == "" {
+		return nil
+	}
+
+	var updated []string
+	for cc, count := range current {
+		file := filepath.Join(dataDir, strings.ToLower(cc)+".zone")
+		if info, err := os.Stat(file); err == nil && time.Since(info.ModTime()) < maxAge {
+			continue
+		}
+		cidrs, err := downloadZone(strings.ToLower(cc), count)
+		if err == nil {
+			err = writeZone(file, cidrs)
+		}
+		if err != nil {
+			fmt.Printf("[GEOIP] Refresh of [%s] failed, keeping current list: %v\n", cc, err)
+			continue
+		}
+		fmt.Printf("[GEOIP] Refreshed [%s]: %d CIDR blocks\n", cc, len(cidrs))
+		updated = append(updated, cc)
+	}
+	if len(updated) > 0 {
+		f.mu.Lock()
+		f.lastConfigSig = "" // make the next SyncConfig reload from disk
+		f.mu.Unlock()
+	}
+	return updated
 }

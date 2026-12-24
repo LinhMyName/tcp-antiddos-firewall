@@ -133,3 +133,18 @@ func BenchmarkInspectFirstPacket(b *testing.B) {
 		_ = e.InspectFirstPacketWithProfile(payload, "GAME-NRO")
 	}
 }
+
+func TestHTTPRouteDoesNotBanOrdinaryClients(t *testing.T) {
+	e := New()
+	for name, req := range map[string]string{
+		"curl": "GET / HTTP/1.1\r\nHost: example.com\r\nUser-Agent: curl/8.5.0\r\nAccept: */*\r\n\r\n",
+		"form": "POST /f HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 10004\r\n\r\na=b",
+	} {
+		if r := e.InspectFirstPacketWithProfile([]byte(req), "HTTP"); r.Matched {
+			t.Errorf("%s flagged as %s on an HTTP route", name, r.Signature)
+		}
+	}
+	if r := e.InspectFirstPacketWithProfile([]byte("GET / HTTP/1.1\r\nHost: x\r\nUser-Agent: MHDDoS\r\n\r\n"), "HTTP"); !r.Matched {
+		t.Error("attack tool signature missed on an HTTP route")
+	}
+}

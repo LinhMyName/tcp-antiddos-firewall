@@ -156,6 +156,20 @@ func (c *Collector) IncBlocked() {
 	atomic.AddInt64(&c.totalBlocked, 1)
 }
 
+// CountLayer counts a defense action that is not a block, such as a browser challenge shown to a visitor.
+func (c *Collector) CountLayer(sig string) {
+	c.mu.Lock()
+	c.layerCounts[sig]++
+	c.mu.Unlock()
+}
+
+// CurrentMbpsIn returns the inbound bandwidth of the last one-second sample.
+func (c *Collector) CurrentMbpsIn() float64 {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.curMbpsIn
+}
+
 // AddTrafficIn records inbound client -> firewall bytes and packets.
 func (c *Collector) AddTrafficIn(bytes int64, pkts int64) {
 	atomic.AddInt64(&c.totalBytesIn, bytes)

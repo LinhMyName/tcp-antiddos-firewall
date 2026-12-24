@@ -29,6 +29,7 @@ var staticFS embed.FS
 const (
 	sessionCookieName = "fw_admin_session"
 	maxJSONBodyBytes  = 256 * 1024
+	maxLoginAttempts  = 10 // per client IP per minute
 )
 
 type loginAttempt struct {
@@ -59,14 +60,16 @@ func NewServer(engine *proxy.Engine) *Server {
 func (s *Server) Handler() (http.Handler, error) {
 	mux := http.NewServeMux()
 
-	// Public auth & lookup endpoints
+	// Public auth & liveness endpoints
 	mux.HandleFunc("/api/auth/status", s.handleAuthStatus)
 	mux.HandleFunc("/api/auth/login", s.handleAuthLogin)
 	mux.HandleFunc("/api/auth/logout", s.handleAuthLogout)
-	mux.HandleFunc("/api/lookup", s.handleLookup)
+	mux.HandleFunc("/healthz", s.handleHealth)
 
 	// Protected administrative REST API routes
 	mux.HandleFunc("/api/overview", s.requireAdmin(s.handleOverview))
+	mux.HandleFunc("/api/lookup", s.requireAdmin(s.handleLookup)) // would otherwise confirm origin IPs to anyone
+	mux.HandleFunc("/metrics", s.requireAdmin(s.handleMetrics))
 	mux.HandleFunc("/api/routes", s.requireAdmin(s.handleRoutes))
 	mux.HandleFunc("/api/routes/ping", s.requireAdmin(s.handleRoutePing))
 	mux.HandleFunc("/api/config", s.requireAdmin(s.handleConfig))
@@ -101,6 +104,8 @@ func (s *Server) Start(addr string) error {
 		MaxHeaderBytes:    64 * 1024,
 	}
 
+	printAccessWarnings(s.engine.ConfigManager().Get())
+
 	go func() {
 		if err := s.httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			fmt.Printf("[WEB-ERROR] Control Plane failed on %s: %v\n", addr, err)
@@ -122,6 +127,11 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
 		w.Header().Set("Referrer-Policy", "same-origin")
+
+		if ok, reason := checkRemote(r.RemoteAddr, s.engine.ConfigManager().Get()); !ok {
+			denyRemote(w, r, reason)
+			return
+		}
 
 		origin := r.Header.Get("Origin")
 		if origin != "" {
@@ -146,20 +156,6 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func isAllowedOrigin(origin, reqHost, publicDomain string) bool {
-	low := strings.ToLower(strings.TrimSpace(origin))
-	hostLow := strings.ToLower(strings.TrimSpace(reqHost))
-	if hostLow != "" && (low == "http://"+hostLow || low == "https://"+hostLow) {
-		return true
-	}
-	if dom := strings.ToLower(strings.TrimSpace(publicDomain)); dom != "" {
-		if strings.HasPrefix(low, "http://"+dom) || strings.HasPrefix(low, "https://"+dom) {
-			return true
-		}
-	}
-	return strings.HasPrefix(low, "http://localhost") || strings.HasPrefix(low, "http://127.0.0.1")
-}
-
 func (s *Server) computeSessionToken(pass string) string {
 	mac := hmac.New(sha256.New, s.sessionKey[:])
 	_, _ = mac.Write([]byte("fw-admin-v4:" + pass))
@@ -172,22 +168,20 @@ func (s *Server) isAuthenticated(r *http.Request) bool {
 		return true
 	}
 
-	// 1. Check X-Admin-Key header
-	if key := strings.TrimSpace(r.Header.Get("X-Admin-Key")); key != "" {
+	// 1. X-Admin-Key header or Authorization: Bearer <pass>. Wrong keys share the login attempt budget,
+	// otherwise these headers would allow unlimited password guessing.
+	key := strings.TrimSpace(r.Header.Get("X-Admin-Key"))
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); key == "" && len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		key = strings.TrimSpace(auth[7:])
+	}
+	if key != "" && !s.loginLocked(r.RemoteAddr) {
 		if subtle.ConstantTimeCompare([]byte(key), []byte(pass)) == 1 {
 			return true
 		}
+		s.checkLoginRateLimit(r.RemoteAddr)
 	}
 
-	// 2. Check Authorization: Bearer <pass>
-	if auth := strings.TrimSpace(r.Header.Get("Authorization")); len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
-		token := strings.TrimSpace(auth[7:])
-		if subtle.ConstantTimeCompare([]byte(token), []byte(pass)) == 1 {
-			return true
-		}
-	}
-
-	// 3. Check HttpOnly session cookie
+	// 2. Check HttpOnly session cookie
 	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
 		expected := s.computeSessionToken(pass)
 		if subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(expected)) == 1 {
@@ -212,6 +206,18 @@ func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// loginLocked reports whether this client has used up its password attempts for the current minute.
+func (s *Server) loginLocked(remoteAddr string) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = remoteAddr
+	}
+	s.loginMu.Lock()
+	defer s.loginMu.Unlock()
+	entry := s.loginLimits[host]
+	return entry.count >= maxLoginAttempts && time.Now().Before(entry.resetAt)
+}
+
 func (s *Server) checkLoginRateLimit(remoteAddr string) bool {
 	host, _, err := net.SplitHostPort(remoteAddr)
 	if err != nil {
@@ -231,7 +237,7 @@ func (s *Server) checkLoginRateLimit(remoteAddr string) bool {
 	if now.After(entry.resetAt) {
 		entry = loginAttempt{count: 0, resetAt: now.Add(time.Minute)}
 	}
-	if entry.count >= 10 {
+	if entry.count >= maxLoginAttempts {
 		return false
 	}
 	entry.count++
@@ -309,7 +315,7 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		"ok":        true,
 		"timestamp": time.Now().Format("15:04:05"),
 		"system": map[string]interface{}{
-			"version":          "v4.1.0",
+			"version":          "v4.2.0",
 			"os":               runtime.GOOS,
 			"arch":             runtime.GOARCH,
 			"goroutines":       runtime.NumGoroutine(),
@@ -385,6 +391,11 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 			"max_msgs_per_sec_external": cfg.MaxMsgsPerSecExternal,
 			"max_global_conn_rate":      cfg.MaxGlobalConnRate,
 			"max_global_active":         cfg.MaxGlobalActive,
+			"http_challenge_mode":       cfg.HTTPChallengeMode,
+			"http_challenge_rps":        cfg.HTTPChallengeRPS,
+			"http_challenge_global_rps": cfg.HTTPChallengeGlobalRPS,
+			"http_challenge_paths":      cfg.HTTPChallengePaths,
+			"http_max_rps_per_ip":       cfg.HTTPMaxRPSPerIP,
 		},
 		"routes":       routes,
 		"history":      snap.History,
@@ -702,6 +713,21 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := toInt(req["max_global_active"]); ok && v > 0 {
 			c.MaxGlobalActive = v
+		}
+		if v, ok := req["http_challenge_mode"].(string); ok {
+			c.HTTPChallengeMode = config.NormalizeChallengeMode(v)
+		}
+		if v, ok := toInt(req["http_challenge_rps"]); ok && v >= 0 {
+			c.HTTPChallengeRPS = v
+		}
+		if v, ok := toInt(req["http_challenge_global_rps"]); ok && v >= 0 {
+			c.HTTPChallengeGlobalRPS = v
+		}
+		if v, ok := req["http_challenge_paths"].(string); ok {
+			c.HTTPChallengePaths = strings.TrimSpace(v)
+		}
+		if v, ok := toInt(req["http_max_rps_per_ip"]); ok && v >= 0 {
+			c.HTTPMaxRPSPerIP = v
 		}
 	})
 

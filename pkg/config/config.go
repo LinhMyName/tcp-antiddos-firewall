@@ -2,6 +2,7 @@ package config
 
 import (
 	"bufio"
+	"crypto/rand"
 	"fmt"
 	"net"
 	"os"
@@ -27,6 +28,29 @@ type Config struct {
 	WebPort         int
 	WebPublicDomain string
 	WebAdminPass    string
+	// WebAllowedIPs lists IPs/CIDRs that may reach the control plane (empty = any; loopback always may).
+	WebAllowedIPs string
+
+	// HTTP flood defense, applied to routes whose protocol is HTTP or HTTPS
+	HTTPChallengeMode       string // "auto" (suspicious clients, listed paths, floods), "always", "off"
+	HTTPChallengeDifficulty int    // leading zero bits a browser must find
+	HTTPChallengeTTLSec     time.Duration
+	HTTPChallengeRPS        int    // auto: per-IP requests/sec that trigger a challenge (0 = off)
+	HTTPChallengeGlobalRPS  int    // auto: uncleared requests/sec per route that challenge everyone (0 = off)
+	HTTPChallengePaths      string // comma-separated path prefixes that always need a challenge
+	HTTPChallengeExempt     string // comma-separated path prefixes never challenged (webhooks, APIs)
+	HTTPMaxRPSPerIP         int    // hard per-IP requests/sec limit, answered with 429 (0 = off)
+	HTTPMaxConnPerIP        int
+	HTTPMaxConnRate         int
+	HTTPTLSCertFile         string
+	HTTPTLSKeyFile          string
+
+	// Attack notifications
+	AlertWebhookURL     string // Discord, Slack, Telegram or any JSON endpoint
+	AlertTelegramChatID string
+	AlertBlockedPerSec  int // 0 = off
+	AlertXDPDropPPS     int // 0 = off
+	AlertMinIntervalSec time.Duration
 
 	// PROXY Protocol (Real Client IP forwarding: "off", "v1", "v2")
 	ProxyProtocol string
@@ -114,11 +138,12 @@ type Config struct {
 
 	// GeoIP & International Traffic Control
 	GeoIPEnabled          bool
-	GeoIPDirection        string   // "both", "in", "out"
-	GeoIPAllowedCountries []string // e.g., ["VN"] or ["VN", "SG", "JP"]
-	GeoIPBlockedCountries []string // e.g., ["CN", "RU"]
-	GeoIPKernelEnforce    bool     // Enforce GeoIP at OS kernel / XDP level
-	GeoIPDataDir          string   // Directory for country CIDR zone files
+	GeoIPDirection        string        // "both", "in", "out"
+	GeoIPAllowedCountries []string      // e.g., ["VN"] or ["VN", "SG", "JP"]
+	GeoIPBlockedCountries []string      // e.g., ["CN", "RU"]
+	GeoIPKernelEnforce    bool          // Enforce GeoIP at OS kernel / XDP level
+	GeoIPDataDir          string        // Directory for country CIDR zone files
+	GeoIPRefreshHours     time.Duration // Re-download zone files older than this (0 = never)
 
 	// Reload & Stats
 	WhitelistReloadSec time.Duration
@@ -130,86 +155,105 @@ type Config struct {
 	BlacklistFile string
 }
 
-// DefaultConfig returns hardened defaults for v4.1.0.
+// DefaultConfig returns hardened defaults for v4.2.0.
 func DefaultConfig() *Config {
 	return &Config{
-		FirewallHost:           "0.0.0.0",
-		FirewallPort:           9999,
-		BackendHost:            "127.0.0.1",
-		BackendPort:            14445,
-		WebEnabled:             true,
-		WebHost:                "0.0.0.0",
-		WebPort:                8080,
-		WebPublicDomain:        "",
-		WebAdminPass:           "admin",
-		ProxyProtocol:          "off",
-		LayerTCPAmpEnabled:     true,
-		LayerUDPShieldEnabled:  true,
-		LayerSignatureEnabled:  true,
-		LayerHalfOpenEnabled:   true,
-		LayerSlowlorisEnabled:  true,
-		LayerSubnetEnabled:     true,
-		LayerSurgeEnabled:      true,
-		LockdownWhitelistOnly:  false,
-		TCPAmpSynLimitPerSec:   1000,
-		TCPAmpSynAckGlobalPPS:  500,
-		TCPAmpRstGlobalPPS:     500,
-		XDPSynProxyEnabled:     true,
-		XDPGeoIPEnforce:        true,
-		ICMPGlobalPPS:          50,
-		UDPDropFragments:       true,
-		UDPBlockAmplifiers:     true,
-		UDPDefaultPolicy:       "ratelimit",
-		UDPGlobalPPS:           5000,
-		UDPPerIPPPS:            300,
-		UDPPerIPBPS:            2 * 1024 * 1024, // 2 MB/s per source IP
-		UDPPortLimits:          "",
-		UDPMinPayloadBytes:     1,
-		UDPMaxPayloadBytes:     1472,
-		UDPSessionTimeoutSec:   30 * time.Second,
-		UDPCookieChallenge:     false,
-		MaxConnPerIP:           200,
-		MaxConnRate:            100,
-		MaxConnPerExternalIP:   5,
-		MaxConnRateExternal:    3,
-		MaxMsgsPerSecExternal:  50,
-		MaxGlobalConnRate:      500,
-		MaxGlobalActive:        2000,
-		MaxBytesPerSec:         10 * 1024 * 1024, // 10 MB/s
-		MaxMsgsPerSec:          500,
-		PenaltyThreshold:       150,
-		AutoBlacklistOffenses:  3,
-		BlockDuration1:         30 * time.Second,
-		BlockDuration2:         120 * time.Second,
-		BlockDuration3:         600 * time.Second,
-		BlockDuration4:         86400 * time.Second,
-		MaxHalfOpenPerIP:       10,
-		MaxGlobalHalfOpen:      200,
-		HalfOpenTimeoutSec:     3 * time.Second,
-		SlowlorisTimeoutSec:    8 * time.Second,
-		SlowlorisMinBytes:      100,
-		IdleTimeoutSec:         600 * time.Second,
-		SubnetBlockThreshold24: 3,
-		SubnetBlockThreshold16: 2,
-		ClusterDetectMinIPs:    60,
-		ClusterDetectWindowSec: 5 * time.Second,
-		SurgeMultiplier:        3.0,
-		SurgeCooldownSec:       30 * time.Second,
-		MaxAcceptRateAttack:    50,
-		KernelBlockEnabled:     true,
-		KernelBlockMinLevel:    3,
-		KernelRuleCleanupHours: 24,
-		GeoIPEnabled:           false,
-		GeoIPDirection:         "both",
-		GeoIPAllowedCountries:  []string{"VN"},
-		GeoIPBlockedCountries:  nil,
-		GeoIPKernelEnforce:     false,
-		GeoIPDataDir:           "geoip",
-		WhitelistReloadSec:     60 * time.Second,
-		StatsIntervalSec:       5 * time.Second,
-		ConfigFile:             "config.txt",
-		WhitelistFile:          "whitelist.txt",
-		BlacklistFile:          "blacklist.txt",
+		FirewallHost:            "0.0.0.0",
+		FirewallPort:            9999,
+		BackendHost:             "127.0.0.1",
+		BackendPort:             14445,
+		WebEnabled:              true,
+		WebHost:                 "127.0.0.1",
+		WebPort:                 8080,
+		WebPublicDomain:         "",
+		WebAdminPass:            "admin",
+		ProxyProtocol:           "off",
+		LayerTCPAmpEnabled:      true,
+		LayerUDPShieldEnabled:   true,
+		LayerSignatureEnabled:   true,
+		LayerHalfOpenEnabled:    true,
+		LayerSlowlorisEnabled:   true,
+		LayerSubnetEnabled:      true,
+		LayerSurgeEnabled:       true,
+		LockdownWhitelistOnly:   false,
+		TCPAmpSynLimitPerSec:    1000,
+		TCPAmpSynAckGlobalPPS:   500,
+		TCPAmpRstGlobalPPS:      500,
+		XDPSynProxyEnabled:      true,
+		XDPGeoIPEnforce:         true,
+		ICMPGlobalPPS:           50,
+		UDPDropFragments:        true,
+		UDPBlockAmplifiers:      true,
+		UDPDefaultPolicy:        "ratelimit",
+		UDPGlobalPPS:            5000,
+		UDPPerIPPPS:             300,
+		UDPPerIPBPS:             2 * 1024 * 1024, // 2 MB/s per source IP
+		UDPPortLimits:           "",
+		UDPMinPayloadBytes:      1,
+		UDPMaxPayloadBytes:      1472,
+		UDPSessionTimeoutSec:    30 * time.Second,
+		UDPCookieChallenge:      false,
+		MaxConnPerIP:            200,
+		MaxConnRate:             100,
+		MaxConnPerExternalIP:    5,
+		MaxConnRateExternal:     3,
+		MaxMsgsPerSecExternal:   50,
+		MaxGlobalConnRate:       500,
+		MaxGlobalActive:         2000,
+		MaxBytesPerSec:          10 * 1024 * 1024, // 10 MB/s
+		MaxMsgsPerSec:           500,
+		PenaltyThreshold:        150,
+		AutoBlacklistOffenses:   3,
+		BlockDuration1:          30 * time.Second,
+		BlockDuration2:          120 * time.Second,
+		BlockDuration3:          600 * time.Second,
+		BlockDuration4:          86400 * time.Second,
+		MaxHalfOpenPerIP:        10,
+		MaxGlobalHalfOpen:       200,
+		HalfOpenTimeoutSec:      3 * time.Second,
+		SlowlorisTimeoutSec:     8 * time.Second,
+		SlowlorisMinBytes:       100,
+		IdleTimeoutSec:          600 * time.Second,
+		SubnetBlockThreshold24:  3,
+		SubnetBlockThreshold16:  2,
+		ClusterDetectMinIPs:     60,
+		ClusterDetectWindowSec:  5 * time.Second,
+		SurgeMultiplier:         3.0,
+		SurgeCooldownSec:        30 * time.Second,
+		MaxAcceptRateAttack:     50,
+		KernelBlockEnabled:      true,
+		KernelBlockMinLevel:     3,
+		KernelRuleCleanupHours:  24,
+		GeoIPEnabled:            false,
+		GeoIPDirection:          "both",
+		GeoIPAllowedCountries:   []string{"VN"},
+		GeoIPBlockedCountries:   nil,
+		GeoIPKernelEnforce:      false,
+		GeoIPDataDir:            "geoip",
+		WhitelistReloadSec:      60 * time.Second,
+		StatsIntervalSec:        5 * time.Second,
+		WebAllowedIPs:           "",
+		HTTPChallengeMode:       "auto",
+		HTTPChallengeDifficulty: 16,
+		HTTPChallengeTTLSec:     time.Hour,
+		HTTPChallengeRPS:        20,
+		HTTPChallengeGlobalRPS:  200,
+		HTTPChallengePaths:      "",
+		HTTPChallengeExempt:     "",
+		HTTPMaxRPSPerIP:         50,
+		HTTPMaxConnPerIP:        32,
+		HTTPMaxConnRate:         20,
+		HTTPTLSCertFile:         "",
+		HTTPTLSKeyFile:          "",
+		AlertWebhookURL:         "",
+		AlertTelegramChatID:     "",
+		AlertBlockedPerSec:      100,
+		AlertXDPDropPPS:         2000,
+		AlertMinIntervalSec:     5 * time.Minute,
+		GeoIPRefreshHours:       168 * time.Hour,
+		ConfigFile:              "config.txt",
+		WhitelistFile:           "whitelist.txt",
+		BlacklistFile:           "blacklist.txt",
 	}
 }
 
@@ -242,6 +286,8 @@ func NewManager(path string) (*Manager, error) {
 	m.snap.Store(def)
 	if err := m.Load(); err != nil {
 		if os.IsNotExist(err) {
+			// Never create a config that carries a publicly known admin password.
+			m.Update(func(c *Config) { c.WebAdminPass = rand.Text() })
 			if err := m.SaveDefault(path); err != nil {
 				return nil, err
 			}
@@ -272,6 +318,28 @@ func (m *Manager) Update(fn func(*Config)) {
 func parseBool(val string) bool {
 	v := strings.ToLower(strings.TrimSpace(val))
 	return v == "true" || v == "1" || v == "yes" || v == "on"
+}
+
+// stripComment removes a trailing "# comment". A '#' inside a value (such as a password) is kept.
+func stripComment(line string) string {
+	for i := 1; i < len(line); i++ {
+		if line[i] == '#' && (line[i-1] == ' ' || line[i-1] == '\t') {
+			return strings.TrimSpace(line[:i])
+		}
+	}
+	return line
+}
+
+// NormalizeChallengeMode maps a config value to "auto", "always" or "off".
+func NormalizeChallengeMode(val string) string {
+	switch strings.ToLower(strings.TrimSpace(val)) {
+	case "always", "on", "true", "1":
+		return "always"
+	case "off", "false", "0", "none":
+		return "off"
+	default:
+		return "auto"
+	}
 }
 
 func normalizeUDPPolicy(val string) string {
@@ -311,9 +379,7 @@ func (m *Manager) Load() error {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
 			continue
 		}
-		if idx := strings.Index(line, "#"); idx != -1 {
-			line = strings.TrimSpace(line[:idx])
-		}
+		line = stripComment(line)
 		parts := strings.SplitN(line, "=", 2)
 		if len(parts) != 2 {
 			continue
@@ -349,6 +415,66 @@ func (m *Manager) Load() error {
 		case "web_admin_pass":
 			if val != "" {
 				newCfg.WebAdminPass = val
+			}
+		case "web_allowed_ips":
+			newCfg.WebAllowedIPs = val
+		case "http_challenge_mode":
+			newCfg.HTTPChallengeMode = NormalizeChallengeMode(val)
+		case "http_challenge_difficulty":
+			if n, err := strconv.Atoi(val); err == nil && n >= 1 {
+				newCfg.HTTPChallengeDifficulty = n
+			}
+		case "http_challenge_ttl_sec":
+			if n, err := strconv.Atoi(val); err == nil && n >= 1 {
+				newCfg.HTTPChallengeTTLSec = time.Duration(n) * time.Second
+			}
+		case "http_challenge_rps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.HTTPChallengeRPS = n
+			}
+		case "http_challenge_global_rps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.HTTPChallengeGlobalRPS = n
+			}
+		case "http_challenge_paths":
+			newCfg.HTTPChallengePaths = val
+		case "http_challenge_exempt_paths":
+			newCfg.HTTPChallengeExempt = val
+		case "http_max_rps_per_ip":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.HTTPMaxRPSPerIP = n
+			}
+		case "http_max_conn_per_ip":
+			if n, err := strconv.Atoi(val); err == nil && n >= 1 {
+				newCfg.HTTPMaxConnPerIP = n
+			}
+		case "http_max_conn_rate":
+			if n, err := strconv.Atoi(val); err == nil && n >= 1 {
+				newCfg.HTTPMaxConnRate = n
+			}
+		case "http_tls_cert_file":
+			newCfg.HTTPTLSCertFile = val
+		case "http_tls_key_file":
+			newCfg.HTTPTLSKeyFile = val
+		case "alert_webhook_url":
+			newCfg.AlertWebhookURL = val
+		case "alert_telegram_chat_id":
+			newCfg.AlertTelegramChatID = val
+		case "alert_blocked_per_sec":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.AlertBlockedPerSec = n
+			}
+		case "alert_xdp_drop_pps":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.AlertXDPDropPPS = n
+			}
+		case "alert_min_interval_sec":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.AlertMinIntervalSec = time.Duration(n) * time.Second
+			}
+		case "geoip_refresh_hours":
+			if n, err := strconv.Atoi(val); err == nil && n >= 0 {
+				newCfg.GeoIPRefreshHours = time.Duration(n) * time.Hour
 			}
 		case "proxy_protocol":
 			valLower := strings.ToLower(val)
@@ -622,7 +748,7 @@ func (m *Manager) Save() error {
 	allowed := strings.Join(cfg.GeoIPAllowedCountries, ",")
 	blocked := strings.Join(cfg.GeoIPBlockedCountries, ",")
 
-	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v4.1.0
+	content := fmt.Sprintf(`# Anti-DDoS High-Performance Firewall v4.2.0
 # Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
@@ -641,6 +767,32 @@ web_host=%s
 web_port=%d
 web_public_domain=%s
 web_admin_pass=%s
+web_allowed_ips=%s
+
+# ============================================================
+# HTTP FLOOD SHIELD (chi ap dung cho route HTTP / HTTPS)
+# ============================================================
+http_challenge_mode=%s
+http_challenge_difficulty=%d
+http_challenge_ttl_sec=%d
+http_challenge_rps=%d
+http_challenge_global_rps=%d
+http_challenge_paths=%s
+http_challenge_exempt_paths=%s
+http_max_rps_per_ip=%d
+http_max_conn_per_ip=%d
+http_max_conn_rate=%d
+http_tls_cert_file=%s
+http_tls_key_file=%s
+
+# ============================================================
+# ALERTS (Discord / Slack / Telegram / JSON webhook)
+# ============================================================
+alert_webhook_url=%s
+alert_telegram_chat_id=%s
+alert_blocked_per_sec=%d
+alert_xdp_drop_pps=%d
+alert_min_interval_sec=%d
 
 # ============================================================
 # PROXY PROTOCOL (Day IP that cua Client ve Backend Server)
@@ -661,7 +813,7 @@ layer_surge_enabled=%v
 lockdown_whitelist_only=%v
 
 # ============================================================
-# TCP AMPLIFICATION, SYNPROXY & ICMP SHIELD (XDP / Kernel)
+# TCP AMPLIFICATION, SYN FINGERPRINT & ICMP SHIELD (XDP / Kernel)
 # ============================================================
 tcpamp_syn_limit_per_sec=%d
 tcpamp_synack_global_pps=%d
@@ -738,6 +890,7 @@ geoip_blocked_countries=%s
 geoip_direction=%s
 geoip_kernel_enforce=%v
 geoip_data_dir=%s
+geoip_refresh_hours=%d
 
 # ============================================================
 # KERNEL-LEVEL BLOCKING (Linux XDP/nftables/ipset | Windows WFP/Firewall)
@@ -761,6 +914,24 @@ stats_interval_sec=%d
 		cfg.WebPort,
 		cfg.WebPublicDomain,
 		cfg.WebAdminPass,
+		cfg.WebAllowedIPs,
+		cfg.HTTPChallengeMode,
+		cfg.HTTPChallengeDifficulty,
+		int(cfg.HTTPChallengeTTLSec.Seconds()),
+		cfg.HTTPChallengeRPS,
+		cfg.HTTPChallengeGlobalRPS,
+		cfg.HTTPChallengePaths,
+		cfg.HTTPChallengeExempt,
+		cfg.HTTPMaxRPSPerIP,
+		cfg.HTTPMaxConnPerIP,
+		cfg.HTTPMaxConnRate,
+		cfg.HTTPTLSCertFile,
+		cfg.HTTPTLSKeyFile,
+		cfg.AlertWebhookURL,
+		cfg.AlertTelegramChatID,
+		cfg.AlertBlockedPerSec,
+		cfg.AlertXDPDropPPS,
+		int(cfg.AlertMinIntervalSec.Seconds()),
 		cfg.ProxyProtocol,
 		cfg.LayerTCPAmpEnabled,
 		cfg.LayerUDPShieldEnabled,
@@ -821,6 +992,7 @@ stats_interval_sec=%d
 		cfg.GeoIPDirection,
 		cfg.GeoIPKernelEnforce,
 		cfg.GeoIPDataDir,
+		int(cfg.GeoIPRefreshHours.Hours()),
 		cfg.KernelBlockEnabled,
 		cfg.KernelBlockMinLevel,
 		cfg.KernelRuleCleanupHours,
@@ -828,7 +1000,11 @@ stats_interval_sec=%d
 		int(cfg.StatsIntervalSec.Seconds()),
 	)
 
-	return os.WriteFile(path, []byte(content), 0644)
+	// The file holds the admin password and webhook secrets: keep it private to its owner.
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0600)
 }
 
 // SaveDefault writes a clean default config file.
@@ -847,6 +1023,15 @@ func (c *Config) BackendAddress() string {
 // FirewallAddress returns host:port for public listening.
 func (c *Config) FirewallAddress() string {
 	return net.JoinHostPort(c.FirewallHost, strconv.Itoa(c.FirewallPort))
+}
+
+// WeakAdminPass reports whether the admin password is empty or one published in this project's docs.
+func (c *Config) WeakAdminPass() bool {
+	switch strings.TrimSpace(c.WebAdminPass) {
+	case "", "admin", "MatKhauManh123":
+		return true
+	}
+	return false
 }
 
 // WebAddress returns host:port for the Web Control Plane.
