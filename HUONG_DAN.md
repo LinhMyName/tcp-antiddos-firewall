@@ -703,6 +703,7 @@ Tính năng **GeoIP International Blocker** cho phép khóa toàn bộ kết n�
 
 - **Tích hợp sẵn Offline 1,666 dải IP Việt Nam (VNNIC/APNIC)** ngay trong file thực thi (hoạt động 100% offline kể cả khi VPS đã khóa đường truyền quốc tế).
 - **Tự động tải & cache** dải IP của bất kỳ quốc gia nào khác vào thư mục `geoip/<mã_quốc_gia>.zone`.
+- **Tự cập nhật** các file này khi cũ hơn `geoip_refresh_hours` (mặc định 168 giờ, `0` = tắt). Nếu bạn tự sửa file `.zone`, hãy đặt `0`; bản trước đó luôn được giữ ở `.zone.bak`.
 
 Mở `config.txt` và cấu hình:
 ```ini
@@ -742,11 +743,12 @@ Từ phiên bản **v3.8**, Firewall tích hợp sẵn trang web điều khiển
 
 Mặc định khi khởi động, Web Dashboard tự động mở tại cổng **`8080`**:
 - Trên máy local: Mở trình duyệt vào `http://localhost:8080`
-- Trên VPS: Mở trình duyệt vào `http://<IP_VPS_FIREWALL>:8080`
+- Trên VPS (từ v4.2): trang quản trị mặc định chỉ mở trên chính VPS. Từ máy của bạn chạy `ssh -L 8080:127.0.0.1:8080 root@<IP_VPS_FIREWALL>` rồi mở `http://127.0.0.1:8080`
+- Muốn mở trực tiếp ra Internet: đặt `web_host=0.0.0.0`, đổi `web_admin_pass` và điền IP của bạn vào `web_allowed_ips`
 - Cấu hình trong `config.txt`:
   ```ini
   web_enabled=true
-  web_host=0.0.0.0
+  web_host=127.0.0.1
   web_port=8080
   web_public_domain=anti.tenmiencuaban.vn
   ```

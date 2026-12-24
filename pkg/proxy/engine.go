@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"firewall/pkg/acl"
+	"firewall/pkg/alert"
 	"firewall/pkg/behavior"
 	"firewall/pkg/config"
 	"firewall/pkg/detector"
@@ -48,6 +49,7 @@ type Engine struct {
 	tcpAmpPolicy   kernelTCPAmpPolicy
 	extraTCPLimits map[uint16]uint32
 	inflightConns  int64
+	http           *httpFrontend
 
 	listener net.Listener
 	stopChan chan struct{}
@@ -134,6 +136,8 @@ func NewEngine(cfgMgr *config.Manager) *Engine {
 		stats:      statsCollector,
 		stopChan:   make(chan struct{}),
 	}
+
+	e.http = newHTTPFrontend(e)
 
 	e.initRoutes()
 	e.syncGeoIP()
@@ -502,6 +506,7 @@ func (e *Engine) Start() error {
 	go e.telemetryLoop()
 	go e.statsLoop()
 	go e.reloadLoop()
+	go e.geoRefreshLoop()
 
 	<-e.stopChan
 	return nil
@@ -553,6 +558,9 @@ func (e *Engine) Stop() {
 			e.listener = nil
 		}
 		e.routesMu.Unlock()
+		if e.http != nil {
+			e.http.stop()
+		}
 		if e.acl != nil {
 			e.acl.Stop()
 		}
@@ -666,6 +674,7 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
+	isHTTP := isHTTPProtocol(routeConfig.Protocol)
 	if !isWhitelisted && cfg.LayerSubnetEnabled {
 		if blocked, reason := e.detector.IsAddrSubnetBlocked(clientAddr); blocked {
 			recordDrop("HIGH", "SUBNET_BLOCKED", reason)
@@ -673,7 +682,8 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 
 		// Cluster burst detection: elevate Surge adaptive throttling instead of blind 100% lockout.
-		if e.detector.RecordAddrForCluster(clientAddr, cfg) {
+		// HTTP routes skip it: many visitors at once is normal there, and they have their own flood detector.
+		if !isHTTP && e.detector.RecordAddrForCluster(clientAddr, cfg) {
 			e.surge.EscalateElevated(cfg.SurgeCooldownSec)
 		}
 	}
@@ -688,15 +698,20 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 		}
 	}
 
-	mode := e.surge.RecordConnection(cfg)
-	if !isWhitelisted && cfg.LayerSurgeEnabled {
-		if !e.surge.AllowExternalConnection(cfg) {
+	// HTTP routes answer a surge with a browser challenge instead of dropping every new visitor,
+	// and must not push the game routes that share this detector into lockdown.
+	limitCfg := cfg
+	if isHTTP {
+		limitCfg = httpConnLimits(cfg)
+	} else {
+		mode := e.surge.RecordConnection(cfg)
+		if !isWhitelisted && cfg.LayerSurgeEnabled && !e.surge.AllowExternalConnection(cfg) {
 			recordDrop("MEDIUM", "SURGE_THROTTLED", fmt.Sprintf("Dropped under %s mode", mode))
 			return
 		}
 	}
 
-	allowed, limitReason := e.limiter.CheckAndRecordAddr(clientAddr, isWhitelisted, cfg)
+	allowed, limitReason := e.limiter.CheckAndRecordAddr(clientAddr, isWhitelisted, limitCfg)
 	if !allowed {
 		recordDrop("MEDIUM", "RATE_LIMIT_EXCEEDED", limitReason)
 		if !isWhitelisted {
@@ -795,16 +810,21 @@ func (e *Engine) handleClientForRoute(clientConn net.Conn, route *route) {
 	_ = clientConn.SetReadDeadline(time.Time{})
 	tuneTCPConn(clientConn)
 
-	backendHost := cfg.BackendHost
-	backendPort := cfg.BackendPort
-	proxyProto := cfg.ProxyProtocol
-	if route != nil && !routeConfig.IsPrimary {
-		backendHost = routeConfig.OriginIP
-		backendPort = routeConfig.OriginPort
+	if isHTTP {
+		rejected = false
+		e.http.serve(&httpClientConn{
+			Conn:        clientConn,
+			engine:      e,
+			route:       route,
+			cfg:         routeConfig,
+			addr:        clientAddr,
+			whitelisted: isWhitelisted,
+			prefix:      append([]byte(nil), initialBuf[:n]...),
+		}, cfg.IdleTimeoutSec)
+		return
 	}
-	if routeConfig.ProxyProtocol != "" && routeConfig.ProxyProtocol != "inherit" {
-		proxyProto = routeConfig.ProxyProtocol
-	}
+
+	backendHost, backendPort, proxyProto := e.originFor(route, routeConfig)
 
 	startTime := time.Now()
 	if backendAddrParsed, err := netip.ParseAddr(backendHost); err == nil {
@@ -1134,12 +1154,52 @@ func (e *Engine) telemetryLoop() {
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 
+	notifier := alert.New(e.stopChan)
+	const xdpEvery = 5 // reading XDP counters takes the kernel lock, so sample them less often
+	var lastXDP uint64
+	var sample alert.Sample
+	lastBlocked := e.stats.TotalBlocked()
+
+	for tick := 1; ; tick++ {
+		select {
+		case <-e.stopChan:
+			return
+		case now := <-ticker.C:
+			e.stats.SampleTick(e.limiter.GlobalActive())
+
+			blocked := e.stats.TotalBlocked()
+			sample.BlockedPerSec, lastBlocked = blocked-lastBlocked, blocked
+			sample.Mode = e.SurgeMode()
+			sample.HTTPFlood = e.HTTPUnderAttack()
+			sample.ActiveConns = e.limiter.GlobalActive()
+			sample.MbpsIn = e.stats.CurrentMbpsIn()
+			if tick%xdpEvery == 0 {
+				total := e.kernel.XDPStatus().TotalDropped()
+				if total >= lastXDP && tick > xdpEvery {
+					sample.XDPDropPPS = int64(total-lastXDP) / xdpEvery
+				}
+				lastXDP = total
+			}
+			notifier.Observe(sample, e.cfgMgr.Get(), now)
+		}
+	}
+}
+
+// geoRefreshLoop keeps downloaded country ranges current; allocations move between countries over time.
+func (e *Engine) geoRefreshLoop() {
+	timer := time.NewTimer(time.Minute)
+	defer timer.Stop()
 	for {
 		select {
 		case <-e.stopChan:
 			return
-		case <-ticker.C:
-			e.stats.SampleTick(e.limiter.GlobalActive())
+		case <-timer.C:
+			if maxAge := e.cfgMgr.Get().GeoIPRefreshHours; maxAge > 0 {
+				if updated := e.geoip.RefreshStale(maxAge); len(updated) > 0 {
+					e.syncGeoIP()
+				}
+			}
+			timer.Reset(6 * time.Hour)
 		}
 	}
 }
@@ -1250,9 +1310,16 @@ func (e *Engine) BehaviorBlockedCount() int      { return e.behavior.BlockedIPsC
 func (e *Engine) BlockedSubnetsCount() int       { return e.detector.ActiveBlockedSubnetCount() }
 func (e *Engine) SurgeMode() string              { return string(e.surge.CurrentMode()) }
 
+// Running reports whether the proxy is accepting traffic (used by the /healthz endpoint).
+func (e *Engine) Running() bool {
+	e.routesMu.RLock()
+	defer e.routesMu.RUnlock()
+	return e.running
+}
+
 func (e *Engine) printBanner(cfg *config.Config) {
 	fmt.Println("============================================================")
-	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP/UDP FIREWALL v4.1.0")
+	fmt.Println("  ANTI-DDOS HIGH-PERFORMANCE TCP/UDP FIREWALL v4.2.0")
 	fmt.Println("  Lock-Free XDP + Multi-Layer UDP Shield + Netlink/WFP + Web Control")
 	fmt.Println("============================================================")
 	fmt.Printf("  Primary Endpoint: %s -> %s\n", cfg.FirewallAddress(), cfg.BackendAddress())

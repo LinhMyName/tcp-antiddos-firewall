@@ -427,6 +427,8 @@
                       <option value="TCP+SYN">TCP + SYN Shield</option>
                       <option value="GAME-NRO">Game NRO (NoDelay TCP)</option>
                       <option value="RAW-TCP">Raw TCP Stream</option>
+                      <option value="HTTP">HTTP (chống flood web bằng thử thách)</option>
+                      <option value="HTTPS">HTTPS (cần chứng chỉ trong config.txt)</option>
                       <option value="UDP-GAME">UDP Game Proxy (Batch + Per-IP)</option>
                       <option value="UDP-RAKNET">UDP RakNet (Minecraft Bedrock / Rust)</option>
                       <option value="UDP-A2S">UDP Source Engine (A2S Query Cache)</option>
@@ -812,6 +814,36 @@
                   <div class="field">
                     <label for="cfgMaxGlobalRate">Tổng kết nối mới/s toàn hệ thống</label>
                     <input type="number" id="cfgMaxGlobalRate" class="mono" min="10" max="100000" />
+                  </div>
+                </div>
+
+                <div class="form-section-title">5. Khiên HTTP flood (chỉ áp dụng cho route HTTP / HTTPS)</div>
+                <div class="field-row-3">
+                  <div class="field">
+                    <label for="cfgHttpMode">Thử thách trình duyệt</label>
+                    <select id="cfgHttpMode">
+                      <option value="auto">Tự động — khi nghi ngờ hoặc bị flood</option>
+                      <option value="always">Luôn bật với mọi khách</option>
+                      <option value="off">Tắt</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="cfgHttpRps">Request/s để thử thách</label>
+                    <input type="number" id="cfgHttpRps" class="mono" min="0" max="100000" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgHttpMaxRps">Request/s tối đa mỗi IP</label>
+                    <input type="number" id="cfgHttpMaxRps" class="mono" min="0" max="100000" />
+                  </div>
+                </div>
+                <div class="field-row-2">
+                  <div class="field">
+                    <label for="cfgHttpGlobalRps">Request/s mỗi route để coi là flood</label>
+                    <input type="number" id="cfgHttpGlobalRps" class="mono" min="0" max="1000000" />
+                  </div>
+                  <div class="field">
+                    <label for="cfgHttpPaths">Đường dẫn luôn cần thử thách</label>
+                    <input type="text" id="cfgHttpPaths" class="mono" placeholder="VD: /login,/search" />
                   </div>
                 </div>
 

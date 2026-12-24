@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"firewall/pkg/config"
+	"firewall/pkg/httpguard"
 )
 
 func (e *Engine) routesFilePath() string {
@@ -35,7 +36,7 @@ type Route struct {
 	ListenPort     int    `json:"listen_port"` // Any TCP/UDP port 1..65535
 	OriginIP       string `json:"origin_ip"`
 	OriginPort     int    `json:"origin_port"`
-	Protocol       string `json:"protocol"`        // TCP: "TCP", "TCP+SYN", "GAME-NRO", "RAW-TCP" | UDP: "UDP", "UDP-GAME", "UDP-RAKNET", "UDP-A2S", "UDP-QUIC"
+	Protocol       string `json:"protocol"`        // TCP: "TCP", "TCP+SYN", "GAME-NRO", "RAW-TCP" | L7: "HTTP", "HTTPS" | UDP: "UDP", "UDP-GAME", "UDP-RAKNET", "UDP-A2S", "UDP-QUIC"
 	ProxyProtocol  string `json:"proxy_protocol"`  // "inherit", "off", "v1", "v2"
 	InspectionMode string `json:"inspection_mode"` // "standard", "strict_game", "l4_fast"
 	Enabled        bool   `json:"enabled"`
@@ -67,6 +68,7 @@ type route struct {
 	extraListeners []net.Listener
 	udpServer      *udpRouteServer
 	stopListener   chan struct{}
+	httpFlood      httpguard.FloodDetector
 }
 
 func effectiveBindHost(listenHost, fallback string) string {
@@ -313,6 +315,11 @@ func (e *Engine) bindRouteEndpoint(r *route) (*routeBinding, error) {
 		return &routeBinding{udpConns: conns}, nil
 	}
 
+	if r.Protocol == "HTTPS" {
+		if _, err := loadTLSCert(cfg); err != nil {
+			return nil, fmt.Errorf("route #%d: %w", r.ID, err)
+		}
+	}
 	deferSec := int(cfg.HalfOpenTimeoutSec.Seconds())
 	if !cfg.LayerHalfOpenEnabled || deferSec < 0 || (r.Protocol == "RAW-TCP" && r.InspectionMode == "l4_fast") {
 		deferSec = 0
@@ -439,6 +446,11 @@ func (e *Engine) AddRouteWithBind(name, domain, listenHost string, listenPort in
 		protocol = "TCP+SYN"
 	}
 	protoNorm := strings.ToUpper(strings.TrimSpace(protocol))
+	if protoNorm == "HTTPS" {
+		if _, err := loadTLSCert(e.cfgMgr.Get()); err != nil {
+			return Route{}, err
+		}
+	}
 
 	e.routesMu.Lock()
 	defer e.routesMu.Unlock()
@@ -579,6 +591,11 @@ func (e *Engine) UpdateRouteWithBind(id int, name, domain string, listenHost *st
 	desiredProto := target.Protocol
 	if strings.TrimSpace(protocol) != "" {
 		desiredProto = strings.ToUpper(strings.TrimSpace(protocol))
+		if desiredProto == "HTTPS" && target.Protocol != "HTTPS" {
+			if _, err := loadTLSCert(cfg); err != nil {
+				return Route{}, err
+			}
+		}
 		if isUDPProtocol(desiredProto) != isUDPProtocol(target.Protocol) {
 			bindChanged = true
 		}

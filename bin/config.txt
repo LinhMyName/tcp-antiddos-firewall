@@ -1,4 +1,4 @@
-# Anti-DDoS High-Performance Firewall v4.1.0
+# Anti-DDoS High-Performance Firewall v4.2.0
 # Cross-Platform TCP/UDP Reverse Proxy, Lock-Free XDP Shield & Cyber Control Plane
 
 # ============================================================
@@ -15,12 +15,44 @@ backend_port=14445
 # ============================================================
 # WEB CONTROL PLANE & OBSERVABILITY DASHBOARD
 # ============================================================
-# Truy cap giao dien dieu khien tai: http://<IP_VPS>:8080
+# Mac dinh chi mo tren chinh VPS (127.0.0.1). Truy cap tu may ban qua SSH tunnel:
+#   ssh -L 8080:127.0.0.1:8080 root@<IP_VPS>   roi mo http://127.0.0.1:8080
+# Muon mo truc tiep: web_host=0.0.0.0, DOI web_admin_pass va dien web_allowed_ips.
+# Khi mat khau con la "admin", moi truy cap tu xa deu bi tu choi.
 web_enabled=true
-web_host=0.0.0.0
+web_host=127.0.0.1
 web_port=8080
 web_public_domain=
 web_admin_pass=admin
+web_allowed_ips=             # IP/CIDR quan tri, VD: 113.160.1.2,10.0.0.0/8 (trong = moi IP)
+
+# ============================================================
+# HTTP FLOOD SHIELD (chi ap dung cho route co giao thuc HTTP / HTTPS)
+# ============================================================
+# auto  : chi thu thach IP dang nghi, duong dan liet ke ben duoi, hoac khi route bi flood
+# always: moi khach moi deu phai qua thu thach | off: tat
+http_challenge_mode=auto
+http_challenge_difficulty=16     # Do kho proof-of-work (8-24 bit, moi +1 la gap doi cong suc)
+http_challenge_ttl_sec=3600      # Thoi gian hieu luc sau khi vuot qua thu thach
+http_challenge_rps=20            # Request/s moi IP thi bi thu thach (0 = tat)
+http_challenge_global_rps=200    # Request/s chua xac minh tren 1 route thi coi la flood (0 = tat)
+http_challenge_paths=            # Duong dan luon can thu thach, VD: /login,/search
+http_challenge_exempt_paths=     # Duong dan khong bao gio thu thach, VD: /webhook,/api/mobile
+http_max_rps_per_ip=50           # Vuot muc nay tra ve HTTP 429 (0 = tat)
+http_max_conn_per_ip=32          # Ket noi dong thoi moi IP tren route HTTP
+http_max_conn_rate=20            # Ket noi moi/s moi IP tren route HTTP
+http_tls_cert_file=              # Chung chi cho route HTTPS, VD: /etc/letsencrypt/live/<domain>/fullchain.pem
+http_tls_key_file=               # VD: /etc/letsencrypt/live/<domain>/privkey.pem
+
+# ============================================================
+# ALERTS (Discord / Slack / Telegram / JSON webhook)
+# ============================================================
+# Telegram: https://api.telegram.org/bot<TOKEN>/sendMessage va dien alert_telegram_chat_id
+alert_webhook_url=
+alert_telegram_chat_id=
+alert_blocked_per_sec=100        # Canh bao khi so luot chan/giay vuot muc nay (0 = tat)
+alert_xdp_drop_pps=2000          # Canh bao khi XDP loai qua nhieu goi/giay (0 = tat)
+alert_min_interval_sec=300       # Khoang cach toi thieu giua 2 canh bao
 
 # ============================================================
 # PROXY PROTOCOL (Day IP that cua Client ve Backend Server)
@@ -49,7 +81,7 @@ lockdown_whitelist_only=false
 tcpamp_syn_limit_per_sec=1000 # Max SYN/s moi port bao ve (0 = khong gioi han)
 tcpamp_synack_global_pps=500  # Gioi han SYN-ACK toan cuc cho port ngau nhien (XDP)
 tcpamp_rst_global_pps=500     # Gioi han RST toan cuc chong RST flood (XDP)
-xdp_synproxy_enabled=true     # Loc dau van tay TCP SYN cong cu tan cong trong XDP
+xdp_synproxy_enabled=true     # Loc dau van tay SYN cua cong cu tan cong (KHONG phai SYNPROXY; SYN cookies do kernel dam nhiem)
 xdp_geoip_enforce=true        # Day GeoIP LPM_TRIE xuong XDP (bao ve ca TCP & UDP)
 icmp_global_pps=50            # Gioi han ICMP Ping/s chong Smurf/ICMP flood (XDP)
 
@@ -148,6 +180,7 @@ geoip_direction=both
 # Chan cung o tang Kernel OS (Linux ipset / iptables PREROUTING & OUTPUT)
 geoip_kernel_enforce=false
 geoip_data_dir=geoip
+geoip_refresh_hours=168      # Tu tai lai dai IP quoc gia cu hon N gio (0 = tat)
 
 # ============================================================
 # KERNEL-LEVEL BLOCKING (Windows netsh / Linux iptables)

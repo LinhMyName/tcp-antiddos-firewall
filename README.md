@@ -1,10 +1,10 @@
-# High-Performance Anti-DDoS TCP/UDP Proxy Firewall (v4.1.0)
+# High-Performance Anti-DDoS TCP/UDP Proxy Firewall (v4.2.0)
 
 [![Go Version](https://img.shields.io/badge/Go-1.26+-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![Platform](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-blue?style=flat)](https://github.com/LinhMyName/tcp-antiddos-firewall)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Defense](https://img.shields.io/badge/Defense-Lock--Free%20XDP%20%2B%20UDP%20Shield%20%2B%2011%20Layers-red.svg)](README.md)
-[![Release](https://img.shields.io/badge/Release-v4.1.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
+[![Release](https://img.shields.io/badge/Release-v4.2.0-brightgreen.svg)](https://github.com/LinhMyName/tcp-antiddos-firewall/releases)
 
 Hệ thống **Tường Lửa Anti-DDoS kiêm Reverse Proxy TCP/UDP** hiệu năng cao (Lock-Free XDP/eBPF + Pure-Go Netlink `nftables` + Multi-Layer UDP Shield + Cyber Web Control Plane), chuyên dụng đặt trên VPS trung gian để gánh tải tấn công DDoS, lọc sạch traffic độc hại và giấu kín IP Server gốc (Game Server TCP/UDP, dịch vụ web/API, ứng dụng mạng).
 
@@ -50,6 +50,24 @@ Hỗ trợ chạy native đa nền tảng trên **Linux VPS** (Ubuntu, Debian, C
 │  SERVER GỐC (Backend Game / App Server — Ẩn hoàn toàn sau Firewall)  │
 └──────────────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## Cập Nhật v4.2.0 — Chống HTTP Flood, Khóa Trang Quản Trị, Cảnh Báo
+
+- **Route `HTTP` / `HTTPS` có thử thách trình duyệt (proof-of-work):** Trước đây tầng L7 chỉ soi gói đầu tiên của kết nối, nên botnet giả trình duyệt lọt qua. Route HTTP/HTTPS nay kiểm tra **từng request**: khách nghi ngờ phải giải một bài toán SHA-256 nhỏ bằng JavaScript rồi mới tới được server gốc. Cookie xác minh ký HMAC, gắn với IP (IPv6 theo /64) và có hạn; firewall không lưu trạng thái cho thử thách chưa giải nên không bị cạn RAM.
+  - `http_challenge_mode=auto` chỉ thử thách khi một IP gửi quá nhanh, khi vào đường dẫn nặng khai trong `http_challenge_paths`, hoặc khi cả route bị flood.
+  - `http_max_rps_per_ip` giới hạn cứng số request mỗi IP (HTTP 429), kể cả khách đã qua thử thách.
+  - Chặn POST nhỏ giọt (RUDY), hỗ trợ WebSocket, tự đọc lại chứng chỉ HTTPS khi gia hạn.
+  - Route HTTP không còn kích hoạt chế độ Surge của các cổng game dùng chung firewall.
+- **Trang quản trị `:8080` an toàn mặc định:** `web_host` mặc định là `127.0.0.1`; thêm `web_allowed_ips`; **mọi truy cập từ xa bị từ chối khi mật khẩu còn là `admin`**; đoán mật khẩu qua `X-Admin-Key`/`Bearer` bị giới hạn 10 lần/phút; `/api/lookup` yêu cầu đăng nhập (trước đây ai cũng dùng được để xác nhận IP gốc); sửa lỗi CORS chấp nhận `http://localhost.<tên-miền-lạ>`.
+- **Cảnh báo & giám sát:** webhook Discord / Slack / Telegram / JSON khi bắt đầu và kết thúc tấn công; `/metrics` cho Prometheus; `/healthz` cho script keepalived / DNS failover.
+- **GeoIP tự cập nhật:** dải IP quốc gia cũ hơn `geoip_refresh_hours` được tải lại, từ chối danh sách bị cụt hoặc bất thường, giữ bản cũ ở `.bak`. Thay nguồn dự phòng đã ngừng hoạt động.
+- **Log XDP đúng chế độ thật:** trước đây log ghi `native` cả khi đã tự chuyển sang `generic`.
+
+> **Khi nâng cấp:** nếu `config.txt` của bạn vẫn có `web_admin_pass=admin`, trang quản trị chỉ mở được từ chính VPS cho tới khi bạn đổi mật khẩu. File `config.txt` do firewall ghi nay có quyền `0600`.
+
+> `xdp_synproxy_enabled` chỉ lọc dấu vân tay gói SYN của công cụ tấn công, **không phải SYNPROXY**. SYN flood giả mạo IP do SYN cookies của kernel (`optimize-vps.sh` đã bật) và giới hạn SYN trong XDP xử lý.
 
 ---
 
@@ -144,16 +162,18 @@ sudo ./firewall-linux-amd64 -xdp-interface auto
 
 ---
 
-### Truy cập Web Control Plane (`http://<IP_VPS>:8080`)
+### Truy cập Web Control Plane (cổng `8080`)
 
-1. Mở trình duyệt truy cập `http://<IP_VPS>:8080`.
+1. Trang quản trị mặc định chỉ mở trên chính VPS. Từ máy của bạn chạy `ssh -L 8080:127.0.0.1:8080 root@<IP_VPS>` rồi mở `http://127.0.0.1:8080`.
+   Nếu muốn mở trực tiếp: đặt `web_host=0.0.0.0`, đổi `web_admin_pass` và điền `web_allowed_ips` bằng IP của bạn. Kết nối trực tiếp là HTTP không mã hóa, nên SSH tunnel vẫn an toàn hơn.
 2. Nhập mật khẩu `web_admin_pass` đã cấu hình trong `config.txt` khi được yêu cầu đăng nhập (phiên đăng nhập lưu bằng HttpOnly Cookie).
 3. Tại tab **Cổng & Máy chủ**, bạn có thể thêm không giới hạn Endpoint TCP và UDP:
    - **TCP:** `TCP+SYN`, `GAME-NRO`, `RAW-TCP`
+   - **Web:** `HTTP`, `HTTPS` (thử thách trình duyệt, giới hạn request; server gốc nhận HTTP thường kèm `X-Forwarded-For` / `X-Real-IP`)
    - **UDP:** `UDP-GAME`, `UDP-RAKNET` (Minecraft Bedrock/Rust), `UDP-A2S` (Source Engine + A2S Cache), `UDP-QUIC`, `UDP`
 4. Tại tab **Phòng thủ & Cấu hình**, bạn có thể bật/tắt nóng **Khiên UDP đa tầng**, **Chặn Fragment**, **Chặn UDP Amplification**, **Chính sách UDP mặc định**, **XDP SYN Fingerprint**, **GeoIP Quốc tế (IN & OUT)** và lưu thẳng xuống `config.txt`.
 
-> Lưu ý cho VPS chỉ chạy Game TCP: có thể chuyển `udp_default_policy=drop` (trong `config.txt` hoặc Web UI) để khóa cứng mọi lưu lượng UDP đi vào các cổng không khai báo ngay tại tầng XDP.
+> Lưu ý cho VPS chỉ chạy Game TCP: có thể chuyển `udp_default_policy=drop` (trong `config.txt` hoặc Web UI) để khóa cứng mọi lưu lượng UDP đi vào các cổng không khai báo ngay tại tầng XDP. Chế độ này cũng chặn gói DNS/NTP trả về cho chính VPS, nên hãy thêm IP máy chủ DNS vào `whitelist.txt` trước khi bật.
 
 ---
 
@@ -166,12 +186,34 @@ firewall_port=9999
 backend_host=127.0.0.1
 backend_port=14445
 
-# Web Control Plane (http://<IP_VPS>:8080)
+# Web Control Plane
 web_enabled=true
-web_host=0.0.0.0
+web_host=127.0.0.1             # 0.0.0.0 = mở ra Internet (phải đổi mật khẩu trước)
 web_port=8080
 web_public_domain=
-web_admin_pass=admin
+web_admin_pass=admin           # Còn là "admin" thì mọi truy cập từ xa bị từ chối
+web_allowed_ips=               # VD: 113.160.1.2,10.0.0.0/8
+
+# HTTP Flood Shield (route HTTP / HTTPS)
+http_challenge_mode=auto       # auto | always | off
+http_challenge_difficulty=16
+http_challenge_ttl_sec=3600
+http_challenge_rps=20
+http_challenge_global_rps=200
+http_challenge_paths=          # VD: /login,/search
+http_challenge_exempt_paths=   # VD: /webhook,/api/mobile (client không chạy JavaScript)
+http_max_rps_per_ip=50
+http_max_conn_per_ip=32
+http_max_conn_rate=20
+http_tls_cert_file=            # Bắt buộc cho route HTTPS
+http_tls_key_file=
+
+# Cảnh báo
+alert_webhook_url=             # Discord / Slack / Telegram / JSON
+alert_telegram_chat_id=
+alert_blocked_per_sec=100
+alert_xdp_drop_pps=2000
+alert_min_interval_sec=300
 
 # PROXY Protocol (off | v1 | v2 — v2 hỗ trợ cả TCP STREAM và UDP DGRAM)
 proxy_protocol=off
@@ -213,9 +255,19 @@ geoip_allowed_countries=VN
 geoip_blocked_countries=
 geoip_direction=both           # both | in | out
 geoip_kernel_enforce=false
+geoip_refresh_hours=168        # 0 = không tự cập nhật
 ```
 
 Xem thêm hướng dẫn cấu hình PROXY Protocol v1/v2 chi tiết cho Java/C#/Node.js/Go/Python/Nginx tại [`HUONG_DAN.md`](HUONG_DAN.md).
+
+### Giám sát bằng Prometheus
+
+```yaml
+scrape_configs:
+  - job_name: firewall
+    authorization: { credentials: "<web_admin_pass>" }
+    static_configs: [{ targets: ["127.0.0.1:8080"] }]
+```
 
 ---
 

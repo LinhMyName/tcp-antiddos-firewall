@@ -82,6 +82,9 @@ func (e *SignatureEngine) InspectFirstPacketWithProfile(payload []byte, protocol
 	}
 
 	protoUpper := strings.ToUpper(strings.TrimSpace(protocol))
+	// On HTTP routes these two patterns also match ordinary traffic (curl's header order, a form of ~1000 bytes)
+	// and would ban real visitors; the request limiter and slow-body guard cover those attacks there.
+	isHTTPRoute := protoUpper == "HTTP" || protoUpper == "HTTPS"
 	isTLSClientHello := n >= 6 && payload[0] == 0x16 && payload[1] == 0x03 && payload[2] <= 0x04 && payload[5] == 0x01
 
 	// 1. Strict RFC SOCKS4 / SOCKS4a Proxy Detection (avoids binary game false positives)
@@ -189,7 +192,7 @@ func (e *SignatureEngine) InspectFirstPacketWithProfile(payload []byte, protocol
 	// 9. HTTP-specific Flood Signatures (only evaluate when payload looks like ASCII/HTTP or not TLS)
 	if !isTLSClientHello {
 		// LOIC HTTP Flood
-		if bytes.Contains(payload, patLOIC1) || bytes.Contains(payload, patLOIC2) {
+		if bytes.Contains(payload, patLOIC1) || (!isHTTPRoute && bytes.Contains(payload, patLOIC2)) {
 			return MatchResult{
 				Matched:     true,
 				Signature:   "LOIC_HTTP_FLOOD",
@@ -224,7 +227,7 @@ func (e *SignatureEngine) InspectFirstPacketWithProfile(payload []byte, protocol
 		}
 
 		// R-U-Dead-Yet (RUDY) Slow POST
-		if bytes.Contains(payload, patRUDY1) && bytes.Contains(payload, patRUDY2) {
+		if !isHTTPRoute && bytes.Contains(payload, patRUDY1) && bytes.Contains(payload, patRUDY2) {
 			return MatchResult{
 				Matched:     true,
 				Signature:   "RUDY_SLOW_POST",

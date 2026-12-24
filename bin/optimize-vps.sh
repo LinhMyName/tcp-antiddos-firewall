@@ -342,6 +342,8 @@ EOF
     systemctl restart firewall.service
     echo "[OK] Dich vu firewall.service da duoc kich hoat va dang chay!"
     echo "     Xem log realtime: sudo journalctl -u firewall -f"
+    echo "     Trang quan tri mac dinh chi mo tren chinh VPS. Tu may ban chay:"
+    echo "       ssh -L 8080:127.0.0.1:8080 root@<IP_VPS>   roi mo http://127.0.0.1:8080"
 fi
 
 echo "============================================================"

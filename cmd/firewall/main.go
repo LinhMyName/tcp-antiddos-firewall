@@ -20,7 +20,7 @@ func main() {
 	configPath := flag.String("config", "config.txt", "Path to configuration file")
 	listenAddr := flag.String("listen", "", "Override listen address (host:port, e.g. 0.0.0.0:9999)")
 	backendAddr := flag.String("backend", "", "Override backend game server address (host:port, e.g. 192.168.1.50:14445)")
-	webAddr := flag.String("web", "", "Override Web Control Plane address (host:port, e.g. 0.0.0.0:8080, or 'off')")
+	webAddr := flag.String("web", "", "Override Web Control Plane address (host:port, e.g. 127.0.0.1:8080, or 'off')")
 	whitelistPath := flag.String("whitelist", "", "Path to whitelist file (default: whitelist.txt)")
 	blacklistPath := flag.String("blacklist", "", "Path to blacklist file (default: blacklist.txt)")
 	proxyProto := flag.String("proxy-protocol", "", "Override proxy protocol mode to send client IP (off, v1, v2)")
@@ -146,9 +146,9 @@ func main() {
 				fmt.Printf("[WARN] XDP inactive on %s, UDP/TCP-Amp XDP filters unavailable: %v\n", ifaceName, err)
 			} else {
 				engine.SyncXDPPostAttach()
-				mode := "native"
-				if *xdpGeneric {
-					mode = "generic"
+				mode := engine.Kernel().XDPStatus().Mode
+				if mode == "generic" {
+					fmt.Println("[WARN] XDP is running in generic mode: packets are filtered after the kernel has allocated them, so the maximum drop rate is far lower than native mode. Check the NIC driver or VPS type for native XDP support.")
 				}
 				fmt.Printf("[XDP] Active on %s in %s mode (%d UDP port(s), %d TCP-Amp protected port(s), UDP shield=%v policy=%s, global SYN-ACK cap=%d/s)\n",
 					ifaceName, mode, len(limits)+len(tcpCfg.UDP.PortPolicies), len(tcpCfg.ProtectedPorts)+len(tcpCfg.StrictSynPorts),

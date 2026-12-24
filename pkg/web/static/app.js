@@ -66,7 +66,7 @@
   async function apiFetch(url, options = {}) {
     const opts = Object.assign({ credentials: 'same-origin' }, options);
     const res = await fetch(url, opts);
-    if (res.status === 401 && url !== '/api/auth/login' && url !== '/api/lookup') {
+    if (res.status === 401 && url !== '/api/auth/login') {
       const ok = await ensureAuthPrompt();
       if (ok) {
         return fetch(url, opts);
@@ -274,7 +274,12 @@
         max_conn_rate_external: Number($('#cfgMaxRateExt')?.value || 3),
         max_msgs_per_sec_external: Number($('#cfgMaxMsgsExt')?.value || 50),
         max_global_active: Number($('#cfgMaxGlobalActive')?.value || 2000),
-        max_global_conn_rate: Number($('#cfgMaxGlobalRate')?.value || 500)
+        max_global_conn_rate: Number($('#cfgMaxGlobalRate')?.value || 500),
+        http_challenge_mode: $('#cfgHttpMode')?.value || 'auto',
+        http_challenge_rps: Number($('#cfgHttpRps')?.value || 0),
+        http_max_rps_per_ip: Number($('#cfgHttpMaxRps')?.value || 0),
+        http_challenge_global_rps: Number($('#cfgHttpGlobalRps')?.value || 0),
+        http_challenge_paths: ($('#cfgHttpPaths')?.value || '').trim()
       };
 
       const ok = await saveConfigPayload(payload, 'Đã lưu và áp dụng toàn bộ cấu hình');
@@ -455,6 +460,11 @@
       if ($('#cfgMaxMsgsExt')) $('#cfgMaxMsgsExt').value = cfg.max_msgs_per_sec_external || 50;
       if ($('#cfgMaxGlobalActive')) $('#cfgMaxGlobalActive').value = cfg.max_global_active || 2000;
       if ($('#cfgMaxGlobalRate')) $('#cfgMaxGlobalRate').value = cfg.max_global_conn_rate || 500;
+      if ($('#cfgHttpMode')) $('#cfgHttpMode').value = cfg.http_challenge_mode || 'auto';
+      if ($('#cfgHttpRps')) $('#cfgHttpRps').value = cfg.http_challenge_rps ?? 20;
+      if ($('#cfgHttpMaxRps')) $('#cfgHttpMaxRps').value = cfg.http_max_rps_per_ip ?? 50;
+      if ($('#cfgHttpGlobalRps')) $('#cfgHttpGlobalRps').value = cfg.http_challenge_global_rps ?? 200;
+      if ($('#cfgHttpPaths')) $('#cfgHttpPaths').value = cfg.http_challenge_paths || '';
     }
   }
 
@@ -487,7 +497,8 @@
       'HALFOPEN_FLOOD', 'HALFOPEN_TIMEOUT',
       'BLACKLISTED_IP', 'AUTO_BLACKLIST',
       'SUBNET_BLOCKED', 'CLUSTER_ATTACK',
-      'SURGE_THROTTLED', 'LOCKDOWN_DROP'
+      'SURGE_THROTTLED', 'LOCKDOWN_DROP',
+      'HTTP_CHALLENGE', 'HTTP_RATE_LIMIT', 'HTTP_BAD_POW', 'HTTP_SLOW_BODY'
     ]);
 
     let sigHits = 0;
@@ -503,6 +514,8 @@
       { label: 'L2 · Giới hạn kết nối & Gói tin (Rate Limit)', value: sum('RATE_LIMIT_EXCEEDED', 'PACKET_FLOOD') },
       { label: 'L3 · Half-Open SYN & Treo handshake', value: sum('HALFOPEN_FLOOD', 'HALFOPEN_TIMEOUT') },
       { label: 'L4 · Quét 29 mẫu tấn công L7 (DPI)', value: sigHits },
+      { label: 'L7 · HTTP flood: thử thách đã gửi', value: sum('HTTP_CHALLENGE') },
+      { label: 'L7 · HTTP flood: request bị chặn', value: sum('HTTP_RATE_LIMIT', 'HTTP_BAD_POW') + sum('HTTP_SLOW_BODY') },
       { label: 'L7 · Gom cụm Botnet Subnet /24, /16', value: sum('SUBNET_BLOCKED', 'CLUSTER_ATTACK') },
       { label: 'L8 · Đột biến lưu lượng & Khóa khẩn cấp', value: sum('SURGE_THROTTLED', 'LOCKDOWN_DROP') }
     ];
@@ -767,7 +780,7 @@
       const box = $('#lookupResultBox');
       if (!box) return;
 
-      const res = await fetch('/api/lookup', {
+      const res = await apiFetch('/api/lookup', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ origin_ip, origin_port })
